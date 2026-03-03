@@ -1,0 +1,605 @@
+import express, { type Request, type Response } from "express";
+import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
+import { z, type ZodTypeAny } from "zod";
+
+import { renderDashboard } from "../frontend/dashboard.js";
+import type { FrontendState } from "../frontend/types.js";
+import type { DraftTopic, PostStatus, TodayDraft } from "../shared/types.js";
+import { createBriefingArchive, type PersistedBriefing } from "./services/briefingArchive.js";
+import { buildDashboardSummary } from "./services/dashboard.js";
+import { runComplianceChecks } from "./services/compliance.js";
+import { crawlAndDraftTodayPost as crawlAndDraftTodayPostDefault } from "./services/crawler.js";
+import { evaluateClaimEvidence } from "./services/evidence.js";
+import {
+  DEFAULT_LINK_BOUNDS,
+  recommendInternalLinks
+} from "./services/internalLinks.js";
+import { applyTakedownTransition, createTakedownCase } from "./services/takedown.js";
+import { createPostFromTemplate } from "./services/templates.js";
+import {
+  DEFAULT_TOPIC,
+  isValidTopic,
+  listTopicCategories,
+  resolveTopic
+} from "./services/topicCatalog.js";
+import { InMemoryStore } from "./store.js";
+const parseBody = <TSchema extends ZodTypeAny>(
+  schema: TSchema,
+  req: Request,
+  res: Response
+): z.infer<TSchema> | undefined => {
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      code: "BAD_REQUEST",
+      message: parsed.error.issues[0]?.message ?? "Invalid request"
+    });
+    return undefined;
+  }
+  return parsed.data;
+};
+
+interface BuildAppOptions {
+  crawlAndDraftTodayPost?: (topic: DraftTopic) => Promise<TodayDraft>;
+  archiveDir?: string;
+}
+
+const topicSchema = z.string().refine((value) => isValidTopic(value), {
+  message: "invalid topic"
+});
+
+export const buildApp = (options: BuildAppOptions = {}) => {
+  const app = express();
+  const store = new InMemoryStore();
+  const crawlAndDraft = options.crawlAndDraftTodayPost ?? ((topic: DraftTopic) => crawlAndDraftTodayPostDefault(topic));
+  const archive = createBriefingArchive(
+    options.archiveDir ?? resolve(process.cwd(), "data", "briefings")
+  );
+  let latestTodayDraft: TodayDraft | undefined;
+  let latestDraftPostId: string | undefined;
+  let latestBriefingId: string | undefined;
+  let latestSelectedTopic: DraftTopic = DEFAULT_TOPIC;
+
+  app.use(express.json());
+  app.use(express.urlencoded({ extended: true }));
+
+  const generateTodayDraft = async (
+    topic: DraftTopic
+  ): Promise<{ draft: TodayDraft; postId: string; briefingId: string }> => {
+    const resolvedTopic = resolveTopic(topic);
+    const crawledDraft = await crawlAndDraft(topic);
+    const draft: TodayDraft = {
+      ...crawledDraft,
+      topic,
+      categoryKey: crawledDraft.categoryKey ?? resolvedTopic.category.key,
+      categoryLabel: crawledDraft.categoryLabel ?? resolvedTopic.category.label,
+      topicLabel: crawledDraft.topicLabel ?? resolvedTopic.topic.label
+    };
+    latestTodayDraft = draft;
+
+    const createdPost = store.createPost(
+      createPostFromTemplate({
+        title: draft.title,
+        topic: draft.topic,
+        templateType: "daily",
+        contentKind: "daily",
+        body: draft.body
+      })
+    );
+    latestDraftPostId = createdPost.id;
+
+    const briefingId = `bf_${randomUUID().replaceAll("-", "")}`;
+    const nowIso = new Date().toISOString();
+    const archivedBriefing: PersistedBriefing = {
+      id: briefingId,
+      title: draft.title,
+      categoryKey: draft.categoryKey,
+      categoryLabel: draft.categoryLabel,
+      topic: draft.topic,
+      topicLabel: draft.topicLabel,
+      createdAt: draft.createdAt,
+      updatedAt: nowIso,
+      status: "draft",
+      postId: createdPost.id,
+      draft
+    };
+    await archive.save(archivedBriefing);
+    latestBriefingId = briefingId;
+    latestSelectedTopic = topic;
+
+    return {
+      draft,
+      postId: createdPost.id,
+      briefingId
+    };
+  };
+
+  const syncBriefingStatusByPostId = async (postId: string, status: PostStatus): Promise<void> => {
+    const archivedBriefings = await archive.list();
+    const target = archivedBriefings.find((briefing) => briefing.postId === postId);
+    if (!target) {
+      return;
+    }
+
+    await archive.save({
+      ...target,
+      status,
+      updatedAt: new Date().toISOString()
+    });
+  };
+
+  const buildFrontendState = async (): Promise<FrontendState> => {
+    const archivedBriefings = await archive.list();
+
+    if (archivedBriefings.length > 0 && !latestBriefingId) {
+      latestBriefingId = archivedBriefings[0].id;
+      latestTodayDraft = archivedBriefings[0].draft;
+      latestDraftPostId = archivedBriefings[0].postId;
+      latestSelectedTopic = archivedBriefings[0].topic;
+    }
+
+    if (!isValidTopic(latestSelectedTopic)) {
+      latestSelectedTopic = DEFAULT_TOPIC;
+    }
+
+    const posts = store.listPosts();
+
+    const postsByUpdated = [...posts].sort((left, right) =>
+      right.updatedAt.localeCompare(left.updatedAt)
+    );
+    const complianceByGate = new Map<string, { gate: string; status: "pass" | "fail" | "manual_review"; reasons: string[] }>();
+    for (const post of postsByUpdated) {
+      for (const entry of post.compliance?.results ?? []) {
+        if (!complianceByGate.has(entry.gate)) {
+          complianceByGate.set(entry.gate, {
+            gate: entry.gate,
+            status: entry.status,
+            reasons: entry.reasons
+          });
+        }
+      }
+    }
+
+    const recentPosts = archivedBriefings.map((briefing) => ({
+      id: briefing.id,
+      briefingId: briefing.id,
+      title: briefing.title,
+      topic: briefing.topic,
+      topicLabel: briefing.topicLabel,
+      categoryLabel: briefing.categoryLabel,
+      status: briefing.status,
+      updatedAt: briefing.updatedAt
+    }));
+
+    const pipelineCounts = {
+      draft: archivedBriefings.filter((briefing) => briefing.status === "draft").length,
+      scheduled: archivedBriefings.filter((briefing) => briefing.status === "scheduled").length,
+      published: archivedBriefings.filter((briefing) => briefing.status === "published").length,
+      blocked: archivedBriefings.filter((briefing) => briefing.status === "blocked").length,
+      removed: archivedBriefings.filter((briefing) => briefing.status === "removed").length
+    };
+
+    const complianceTargetPostTitle = latestDraftPostId
+      ? store.getPost(latestDraftPostId)?.title
+      : undefined;
+
+    return {
+      pipelineCounts,
+      compliance: [...complianceByGate.values()],
+      recentPosts,
+      topicGroups: listTopicCategories().map((category) => ({
+        categoryKey: category.key,
+        categoryLabel: category.label,
+        topics: category.topics.map((topic) => ({
+          key: topic.key,
+          label: topic.label
+        }))
+      })),
+      selectedTopic: latestSelectedTopic,
+      complianceTargetPostTitle,
+      todayDraft: latestTodayDraft
+    };
+  };
+
+  app.get("/", async (_req, res) => {
+    const html = renderDashboard(await buildFrontendState());
+    res
+      .type("html")
+      .send(`<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>${html}</body></html>`);
+  });
+
+  app.post("/today-draft", async (req, res) => {
+    const parsed = topicSchema.safeParse(req.body.topic);
+    if (!parsed.success) {
+      res.status(400).send("invalid topic");
+      return;
+    }
+
+    try {
+      await generateTodayDraft(parsed.data);
+      res.redirect(303, "/");
+    } catch (error) {
+      res.status(502).send((error as Error).message);
+    }
+  });
+
+  app.post("/compliance/run-latest", async (_req, res) => {
+    if (!latestDraftPostId) {
+      res.redirect(303, "/");
+      return;
+    }
+
+    const post = store.getPost(latestDraftPostId);
+    if (!post) {
+      res.redirect(303, "/");
+      return;
+    }
+
+    const report = runComplianceChecks(store, post.id);
+    const nextStatus: PostStatus =
+      report.overall === "fail" ? "blocked" : post.status === "blocked" ? "draft" : post.status;
+
+    if (nextStatus !== post.status) {
+      store.updatePost(post.id, { status: nextStatus });
+    }
+
+    await syncBriefingStatusByPostId(post.id, nextStatus);
+
+    res.redirect(303, "/");
+  });
+
+  app.post("/api/drafts/today", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        topic: topicSchema
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    try {
+      const generated = await generateTodayDraft(body.topic);
+      res.json({ ...generated.draft, postId: generated.postId, briefingId: generated.briefingId });
+    } catch (error) {
+      res.status(502).json({ code: "CRAWL_FAILED", message: (error as Error).message });
+    }
+  });
+
+  app.get("/api/briefings", async (_req, res) => {
+    const listed = await archive.list();
+    res.json(listed);
+  });
+
+  app.post("/briefings/:briefingId/delete", async (req, res) => {
+    const briefingId = req.params.briefingId;
+    const existing = await archive.read(briefingId);
+    if (existing?.postId) {
+      store.deletePost(existing.postId);
+    }
+
+    await archive.remove(briefingId);
+
+    if (latestBriefingId === briefingId) {
+      const remaining = await archive.list();
+      if (remaining[0]) {
+        latestBriefingId = remaining[0].id;
+        latestTodayDraft = remaining[0].draft;
+        latestDraftPostId = remaining[0].postId;
+        latestSelectedTopic = remaining[0].topic;
+      } else {
+        latestBriefingId = undefined;
+        latestTodayDraft = undefined;
+        latestDraftPostId = undefined;
+        latestSelectedTopic = DEFAULT_TOPIC;
+      }
+    }
+
+    res.redirect(303, "/#recent-drafts");
+  });
+
+  app.post("/api/sources", (req, res) => {
+    const body = parseBody(
+      z.object({
+        domain: z.string().min(1),
+        url: z.string().url(),
+        title: z.string().min(1),
+        grade: z.enum(["S", "A", "B", "F"]),
+        independenceGroup: z.string().min(1),
+        allowedUse: z.enum(["link_only", "summary", "short_quote", "reuse"]).optional(),
+        robotsAllowed: z.boolean().optional(),
+        licenseNote: z.string().optional(),
+        riskFlags: z.array(z.string()).optional()
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    const source = store.createSource(body);
+    res.status(201).json(source);
+  });
+
+  app.get("/api/sources", (_req, res) => {
+    res.json(store.listSources());
+  });
+
+  app.post("/api/posts", (req, res) => {
+    const body = parseBody(
+      z.object({
+        title: z.string().min(1),
+        topic: z.string().min(1),
+        templateType: z.enum(["daily", "weekly", "monthly"]),
+        contentKind: z.enum(["hub", "cluster", "daily"]),
+        body: z.string().optional()
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    const postDraft = createPostFromTemplate(body);
+    const post = store.createPost(postDraft);
+    res.status(201).json(post);
+  });
+
+  app.get("/api/posts/:postId", (req, res) => {
+    const post = store.getPost(req.params.postId);
+    if (!post) {
+      res.status(404).json({ code: "NOT_FOUND", message: "Post not found" });
+      return;
+    }
+
+    res.json(post);
+  });
+
+  app.post("/api/posts/:postId/claims", (req, res) => {
+    const body = parseBody(
+      z.object({
+        text: z.string().min(1),
+        severity: z.enum(["critical", "major", "minor"])
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    try {
+      const claim = store.createClaim(req.params.postId, body);
+      res.status(201).json(claim);
+    } catch (error) {
+      res.status(404).json({ code: "NOT_FOUND", message: (error as Error).message });
+    }
+  });
+
+  app.post("/api/claims/:claimId/citations", (req, res) => {
+    const body = parseBody(
+      z.object({
+        sourceId: z.string().min(1),
+        url: z.string().url(),
+        excerpt: z.string().optional()
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    try {
+      const citation = store.createCitation(req.params.claimId, body);
+      res.status(201).json(citation);
+    } catch (error) {
+      res.status(400).json({ code: "CITATION_REJECTED", message: (error as Error).message });
+    }
+  });
+
+  app.get("/api/claims/:claimId/evidence-status", (req, res) => {
+    try {
+      const evidence = evaluateClaimEvidence(store, req.params.claimId);
+      res.json(evidence);
+    } catch (error) {
+      res.status(404).json({ code: "NOT_FOUND", message: (error as Error).message });
+    }
+  });
+
+  app.post("/api/posts/:postId/compliance/run", (req, res) => {
+    try {
+      const report = runComplianceChecks(store, req.params.postId);
+      res.json(report);
+    } catch (error) {
+      res.status(404).json({ code: "NOT_FOUND", message: (error as Error).message });
+    }
+  });
+
+  app.post("/api/posts/:postId/internal-links/recommend", (req, res) => {
+    const body = parseBody(
+      z
+        .object({
+          bounds: z
+            .object({
+              minHub: z.number().int().nonnegative(),
+              maxHub: z.number().int().nonnegative(),
+              minCluster: z.number().int().nonnegative(),
+              maxCluster: z.number().int().nonnegative(),
+              maxDaily: z.number().int().nonnegative()
+            })
+            .refine((value) => value.minHub <= value.maxHub, {
+              message: "minHub must be <= maxHub"
+            })
+            .refine((value) => value.minCluster <= value.maxCluster, {
+              message: "minCluster must be <= maxCluster"
+            })
+            .optional()
+        })
+        .optional(),
+      req,
+      res
+    );
+
+    if (body === undefined && req.body !== undefined) {
+      return;
+    }
+
+    try {
+      const recommendation = recommendInternalLinks(
+        store,
+        req.params.postId,
+        body?.bounds ?? DEFAULT_LINK_BOUNDS
+      );
+      res.json(recommendation);
+    } catch (error) {
+      const message = (error as Error).message;
+      const statusCode = message === "Invalid link bounds" ? 400 : 404;
+      res.status(statusCode).json({ code: statusCode === 400 ? "BAD_REQUEST" : "NOT_FOUND", message });
+    }
+  });
+
+  app.post("/api/posts/:postId/schedule", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        timezone: z.string().min(1),
+        scheduledAt: z.string().datetime(),
+        cadence: z.enum(["daily", "weekly", "monthly"]),
+        priority: z.number().int().min(1).max(5)
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    try {
+      const post = store.setPostSchedule(req.params.postId, body);
+      await syncBriefingStatusByPostId(post.id, post.status);
+      res.json(post);
+    } catch (error) {
+      res.status(404).json({ code: "NOT_FOUND", message: (error as Error).message });
+    }
+  });
+
+  app.post("/api/posts/:postId/publish", async (req, res) => {
+    const post = store.getPost(req.params.postId);
+    if (!post) {
+      res.status(404).json({ code: "NOT_FOUND", message: "Post not found" });
+      return;
+    }
+
+    if (!post.schedule) {
+      res.status(409).json({ code: "NOT_SCHEDULED", message: "Post schedule is required" });
+      return;
+    }
+
+    if (post.status === "blocked" || post.status === "removed") {
+      res.status(409).json({
+        code: "NOT_PUBLISHABLE",
+        message: "Post is under takedown control"
+      });
+      return;
+    }
+
+    const scheduledAt = new Date(post.schedule.scheduledAt).getTime();
+    if (scheduledAt > Date.now()) {
+      res.status(409).json({ code: "NOT_DUE", message: "Post schedule time has not arrived" });
+      return;
+    }
+
+    const claims = store.listClaimsByPost(post.id);
+    const failedClaims = claims
+      .map((claim) => evaluateClaimEvidence(store, claim.id))
+      .filter((entry) => !entry.passes);
+
+    if (failedClaims.length > 0) {
+      res.status(409).json({
+        code: "EVIDENCE_FAILED",
+        failingClaimIds: failedClaims.map((entry) => entry.claimId)
+      });
+      return;
+    }
+
+    const compliance = runComplianceChecks(store, post.id);
+    if (compliance.overall !== "pass") {
+      res.status(409).json({ code: "COMPLIANCE_FAILED", compliance });
+      return;
+    }
+
+    const published = store.updatePost(post.id, { status: "published" });
+    await syncBriefingStatusByPostId(post.id, published.status);
+    res.json(published);
+  });
+
+  app.post("/api/posts/:postId/takedown", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        reason: z.string().min(1)
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    const post = store.getPost(req.params.postId);
+    if (!post) {
+      res.status(404).json({ code: "NOT_FOUND", message: "Post not found" });
+      return;
+    }
+
+    const takedown = store.saveTakedown(createTakedownCase(post.id, body.reason, post.status));
+    store.updatePost(post.id, { status: "blocked" });
+    await syncBriefingStatusByPostId(post.id, "blocked");
+    res.status(201).json(takedown);
+  });
+
+  app.patch("/api/takedowns/:takedownId/state", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        state: z.enum(["requested", "in_review", "approved", "rejected", "removed"])
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    const takedown = store.getTakedown(req.params.takedownId);
+    if (!takedown) {
+      res.status(404).json({ code: "NOT_FOUND", message: "Takedown not found" });
+      return;
+    }
+
+    try {
+      const next = applyTakedownTransition(takedown, body.state);
+      store.saveTakedown(next);
+      if (next.state === "removed") {
+        store.updatePost(next.postId, { status: "removed" });
+        await syncBriefingStatusByPostId(next.postId, "removed");
+      }
+      if (next.state === "rejected") {
+        store.updatePost(next.postId, { status: next.previousStatus });
+        await syncBriefingStatusByPostId(next.postId, next.previousStatus);
+      }
+      res.json(next);
+    } catch (error) {
+      res.status(409).json({ code: "INVALID_TRANSITION", message: (error as Error).message });
+    }
+  });
+
+  app.get("/api/dashboard/summary", (_req, res) => {
+    res.json(buildDashboardSummary(store));
+  });
+
+  return { app, store };
+};
