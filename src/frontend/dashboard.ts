@@ -52,8 +52,69 @@ const styles = `
   }
 
   #today-draft-generator,
-  #recent-drafts {
+  #recent-drafts,
+  #settings-panel {
     grid-column: 1 / -1;
+  }
+
+  .settings-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 8px 0 14px;
+  }
+
+  .settings-tab {
+    border: 1px solid #c8d3e6;
+    border-radius: 999px;
+    background: #f3f7ff;
+    color: #2a3d57;
+    font-size: 0.85rem;
+    font-weight: 600;
+    padding: 6px 10px;
+  }
+
+  .settings-grid {
+    display: grid;
+    gap: 10px;
+    grid-template-columns: 1.3fr 1fr;
+  }
+
+  .settings-card {
+    border: 1px solid #d9e1ef;
+    border-radius: 12px;
+    background: #f9fbff;
+    padding: 12px;
+  }
+
+  .settings-card h3 {
+    margin: 0 0 8px;
+    font-size: 0.98rem;
+  }
+
+  .tool-status-list {
+    margin: 0;
+    padding-left: 0;
+    list-style: none;
+    display: grid;
+    gap: 8px;
+  }
+
+  .tool-status-item {
+    border: 1px solid #dce5f3;
+    border-radius: 10px;
+    padding: 8px 10px;
+    background: #fff;
+  }
+
+  .tool-title {
+    font-weight: 700;
+  }
+
+  .tool-meta {
+    margin: 4px 0 0;
+    font-size: 0.85rem;
+    color: var(--muted);
   }
 
   .form-grid {
@@ -189,6 +250,10 @@ const styles = `
       padding: 12px;
     }
 
+    .settings-grid {
+      grid-template-columns: 1fr;
+    }
+
     .recent-row {
       flex-direction: column;
       align-items: stretch;
@@ -293,6 +358,151 @@ const renderPipelineStatus = (state: FrontendState): string => `
   </ul>
 `;
 
+const renderSettingsPanel = (state: FrontendState): string => `
+  <article class="ops-panel" id="settings-panel">
+    <h2>⚙️ 설정</h2>
+    <div class="settings-tabs">
+      <span class="settings-tab">일반 설정</span>
+      <span class="settings-tab">CLI 도구</span>
+      <span class="settings-tab">OAuth 인증</span>
+      <span class="settings-tab">API 연동</span>
+      <span class="settings-tab">채널 메시지</span>
+    </div>
+    <p class="ops-note">CLI 도구 상태를 확인하고 계정을 연결하면 브리핑 원문 AI 요약에 바로 반영됩니다.</p>
+
+    <div class="settings-grid">
+      <section class="settings-card">
+        <h3>CLI 도구 상태</h3>
+        <form method="post" action="/settings/tools/refresh" class="form-grid" data-return-anchor="#settings-panel">
+          <button type="submit">🔄 새로고침</button>
+        </form>
+        <ul class="tool-status-list">
+          ${state.settings.cliTools
+            .map(
+              (tool) =>
+                `<li class="tool-status-item"><div class="tool-title">${escapeHtml(
+                  tool.name
+                )}</div><p class="tool-meta">${escapeHtml(tool.version)} · ${escapeHtml(
+                  tool.installStatus
+                )} · ${escapeHtml(tool.authStatus)}</p><p class="tool-meta">모델: ${escapeHtml(
+                  tool.modelStatus
+                )}</p></li>`
+            )
+            .join("")}
+        </ul>
+      </section>
+
+      <section class="settings-card">
+        <h3>Codex CLI 계정 연결</h3>
+        <p class="ops-note">연결 후 원문 기반 제목/3줄요약/결론 생성에 사용됩니다.</p>
+        <form method="post" action="/settings/codex/connect" class="form-grid" data-return-anchor="#settings-panel">
+          <label for="codex-account-label">계정 라벨</label>
+          <input id="codex-account-label" name="accountLabel" value="${escapeHtml(
+            state.settings.codexAccountLabel ?? "codex-main"
+          )}" />
+          <label for="codex-api-key">API Key</label>
+          <input id="codex-api-key" name="apiKey" type="password" placeholder="sk-..." required />
+          <label for="codex-model">메인 모델</label>
+          <input id="codex-model" name="model" value="${escapeHtml(
+            state.settings.codexModel ?? "gpt-4o-mini"
+          )}" required />
+          <button type="submit">연결 저장</button>
+        </form>
+        <form method="post" action="/settings/codex/disconnect" class="form-grid" data-return-anchor="#settings-panel">
+          <button type="submit">연결 해제</button>
+        </form>
+        <p class="tool-meta">상태: ${state.settings.codexConnected ? "연결됨" : "미연결"}</p>
+        <p class="tool-meta">계정: ${escapeHtml(state.settings.codexAccountLabel ?? "-")}</p>
+        <p class="tool-meta">모델: ${escapeHtml(state.settings.codexModel ?? "모델 목록 없음")}</p>
+        <p class="tool-meta">키: ${escapeHtml(state.settings.codexMaskedKey ?? "저장된 키 없음")}</p>
+      </section>
+    </div>
+  </article>
+`;
+
+const scrollRestoreScript = `
+  <script>
+    (() => {
+      const yKey = 'ops-scroll-y';
+      const anchorKey = 'ops-scroll-anchor';
+
+      const readStorage = (key) => {
+        try {
+          return window.sessionStorage.getItem(key);
+        } catch {
+          return null;
+        }
+      };
+
+      const removeStorage = (key) => {
+        try {
+          window.sessionStorage.removeItem(key);
+        } catch {}
+      };
+
+      const scrollToY = (parsedY) => {
+        window.scrollTo(0, parsedY);
+        window.requestAnimationFrame(() => {
+          window.scrollTo(0, parsedY);
+        });
+      };
+
+      const restore = () => {
+        const rawY = readStorage(yKey);
+        const anchor = readStorage(anchorKey);
+
+        const restoreByAnchor = () => {
+          if (!anchor) {
+            return;
+          }
+
+          const target = document.querySelector(anchor);
+          if (target) {
+            target.scrollIntoView({ block: 'start' });
+          }
+        };
+
+        if (rawY) {
+          const parsedY = Number(rawY);
+          if (!Number.isNaN(parsedY)) {
+            scrollToY(parsedY);
+          } else {
+            restoreByAnchor();
+          }
+        } else {
+          restoreByAnchor();
+        }
+
+        removeStorage(anchorKey);
+        removeStorage(yKey);
+      };
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', restore, { once: true });
+      } else {
+        restore();
+      }
+
+      document.querySelectorAll('form').forEach((form) => {
+        form.addEventListener('submit', () => {
+          try {
+            window.sessionStorage.setItem('ops-scroll-y', String(window.scrollY));
+          } catch {}
+
+          const returnAnchor = form.getAttribute('data-return-anchor');
+          if (returnAnchor) {
+            try {
+              window.sessionStorage.setItem('ops-scroll-anchor', returnAnchor);
+            } catch {}
+          } else {
+            removeStorage(anchorKey);
+          }
+        });
+      });
+    })();
+  </script>
+`;
+
 export const createDefaultFrontendState = (): FrontendState => ({
   pipelineCounts: {
     draft: 0,
@@ -318,7 +528,40 @@ export const createDefaultFrontendState = (): FrontendState => ({
       topics: [{ key: "world:middle-east", label: "중동 분쟁" }]
     }
   ],
-  selectedTopic: "world:middle-east"
+  selectedTopic: "world:middle-east",
+  settings: {
+    codexConnected: false,
+    cliTools: [
+      {
+        name: "Claude Code",
+        version: "미설치",
+        installStatus: "미설치",
+        authStatus: "미설치",
+        modelStatus: "모델 목록 없음"
+      },
+      {
+        name: "Codex CLI",
+        version: "codex-cli 0.106.0",
+        installStatus: "설치됨",
+        authStatus: "미연결",
+        modelStatus: "모델 목록 없음"
+      },
+      {
+        name: "Gemini CLI",
+        version: "미설치",
+        installStatus: "미설치",
+        authStatus: "미설치",
+        modelStatus: "모델 목록 없음"
+      },
+      {
+        name: "OpenCode",
+        version: "1.2.15",
+        installStatus: "설치됨",
+        authStatus: "인증됨",
+        modelStatus: "모델 목록 없음"
+      }
+    ]
+  }
 });
 
 export const renderDashboard = (state: FrontendState): string => `
@@ -333,7 +576,7 @@ export const renderDashboard = (state: FrontendState): string => `
       <article class="ops-panel" id="today-draft-generator">
         <h2>오늘의 게시물 생성</h2>
         <p class="ops-note">대카테고리/소주제를 선택하면 출처별 [제목] + 3줄 요약 + 결론 형식으로 작성됩니다.</p>
-        <form id="today-draft-form" class="form-grid" method="post" action="/today-draft">
+        <form id="today-draft-form" class="form-grid" method="post" action="/today-draft" data-return-anchor="#today-draft-generator">
           <label for="today-topic">주제 선택</label>
           <select id="today-topic" name="topic">
             ${renderTopicOptions(state)}
@@ -346,7 +589,7 @@ export const renderDashboard = (state: FrontendState): string => `
       <article class="ops-panel" id="compliance-panel">
         <h2>Compliance Gate</h2>
         <p class="ops-note">최근 생성한 초안 기준으로 저작권/개인정보/광고 리스크를 검사합니다.</p>
-        <form method="post" action="/compliance/run-latest" class="form-grid">
+        <form method="post" action="/compliance/run-latest" class="form-grid" data-return-anchor="#compliance-panel">
           <input type="text" readonly value="${escapeHtml(
             state.complianceTargetPostTitle ?? "검사 대상 초안이 아직 없습니다"
           )}" />
@@ -373,13 +616,16 @@ export const renderDashboard = (state: FrontendState): string => `
                   post.categoryLabel
                 )}/${escapeHtml(post.topicLabel)} · ${escapeHtml(post.status)} · ${escapeHtml(
                   post.updatedAt
-                )}</div><form class="trash-form" method="post" action="/briefings/${escapeHtml(
-                  post.briefingId
-                )}/delete"><button class="trash-button" type="submit" aria-label="Delete briefing">🗑</button></form></div></li>`
-            )
-            .join("") || "<li>아직 생성된 브리핑이 없습니다.</li>"}
+                 )}</div><form class="trash-form" method="post" action="/briefings/${escapeHtml(
+                   post.briefingId
+                 )}/delete" data-return-anchor="#recent-drafts"><button class="trash-button" type="submit" aria-label="Delete briefing">🗑</button></form></div></li>`
+             )
+             .join("") || "<li>아직 생성된 브리핑이 없습니다.</li>"}
         </ul>
       </article>
+
+      ${renderSettingsPanel(state)}
     </section>
   </main>
+  ${scrollRestoreScript}
 `;

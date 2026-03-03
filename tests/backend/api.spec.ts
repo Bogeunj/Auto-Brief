@@ -380,7 +380,7 @@ describe("backend api", () => {
       .type("form")
       .send({ topic: "policy:korea" });
     expect(submit.status).toBe(303);
-    expect(submit.headers.location).toBe("/");
+    expect(submit.headers.location).toBe("/#today-draft-generator");
 
     const root = await request(app).get("/");
     expect(root.status).toBe(200);
@@ -431,7 +431,7 @@ describe("backend api", () => {
       .send({ topic: "world:middle-east" });
     const runCompliance = await request(app).post("/compliance/run-latest").type("form").send({});
     expect(runCompliance.status).toBe(303);
-    expect(runCompliance.headers.location).toBe("/");
+    expect(runCompliance.headers.location).toBe("/#compliance-panel");
 
     const root = await request(app).get("/");
     expect(root.status).toBe(200);
@@ -580,6 +580,119 @@ describe("backend api", () => {
     expect(rootAfterRemoved.status).toBe(200);
     expect(rootAfterRemoved.text).toContain("published</span> (0)");
     expect(rootAfterRemoved.text).toContain("removed</span> (1)");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("TC-UX4-API-001 /settings/codex/connect persists connection and reflects in root", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-settings-connect-"));
+    const { app } = buildApp({ archiveDir: tempArchiveDir });
+
+    const connect = await request(app)
+      .post("/settings/codex/connect")
+      .type("form")
+      .send({
+        accountLabel: "team-main",
+        apiKey: "sk-codex-test-123",
+        model: "gpt-4o-mini"
+      });
+
+    expect(connect.status).toBe(303);
+    expect(connect.headers.location).toBe("/#settings-panel");
+
+    const root = await request(app).get("/");
+    expect(root.status).toBe(200);
+    expect(root.text).toContain("Codex CLI");
+    expect(root.text).toContain("연결됨");
+    expect(root.text).toContain("gpt-4o-mini");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("TC-UX4-API-002 /settings/codex/disconnect clears connection status", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-settings-disconnect-"));
+    const { app } = buildApp({ archiveDir: tempArchiveDir });
+
+    await request(app)
+      .post("/settings/codex/connect")
+      .type("form")
+      .send({
+        accountLabel: "team-main",
+        apiKey: "sk-codex-test-123",
+        model: "gpt-4o-mini"
+      });
+
+    const disconnect = await request(app).post("/settings/codex/disconnect").type("form").send({});
+    expect(disconnect.status).toBe(303);
+    expect(disconnect.headers.location).toBe("/#settings-panel");
+
+    const root = await request(app).get("/");
+    expect(root.status).toBe(200);
+    expect(root.text).toContain("Codex CLI");
+    expect(root.text).toContain("미연결");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("TC-UX4-API-003 passes connected codex account to crawl pipeline", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-settings-context-"));
+
+    let capturedContext:
+      | {
+          openAiConfig?: {
+            apiKey: string;
+            model: string;
+          };
+        }
+      | undefined;
+
+    const fakeDraft: TodayDraft = {
+      topic: "market:crypto:bitcoin",
+      title: "[2026-03-03] 비트코인 데일리 브리핑",
+      categoryKey: "market",
+      categoryLabel: "시장/금융",
+      topicLabel: "비트코인",
+      body: "본문",
+      createdAt: "2026-03-03T00:00:00.000Z",
+      sources: [],
+      entries: []
+    };
+
+    const { app } = buildApp({
+      archiveDir: tempArchiveDir,
+      crawlAndDraftTodayPost: async (
+        _topic,
+        context?: {
+          openAiConfig?: {
+            apiKey: string;
+            model: string;
+          };
+        }
+      ) => {
+        capturedContext = context;
+        return fakeDraft;
+      }
+    });
+
+    await request(app)
+      .post("/settings/codex/connect")
+      .type("form")
+      .send({
+        accountLabel: "team-main",
+        apiKey: "sk-codex-test-123",
+        model: "gpt-4o-mini"
+      });
+
+    const createDraft = await request(app)
+      .post("/today-draft")
+      .type("form")
+      .send({ topic: "market:crypto:bitcoin" });
+
+    expect(createDraft.status).toBe(303);
+    expect(capturedContext?.openAiConfig).toEqual({
+      apiKey: "sk-codex-test-123",
+      model: "gpt-4o-mini"
+    });
 
     await rm(tempArchiveDir, { recursive: true, force: true });
   });

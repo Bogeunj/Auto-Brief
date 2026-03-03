@@ -94,3 +94,17 @@
 - [x] TC-UX3-CRAWL-002: 저장되는 bullet 문자열에 `핵심 이슈:` 접두가 남지 않음
 - [x] TC-UX3-CRAWL-003: summarizer 실패 시 fallback 요약으로 draft 생성이 유지됨
 - [x] TC-UX3-FE-001: 파이프라인 상태 안내에 상태 유입/실행 경로 문구가 표시됨
+
+## UX Refine 4: Scroll Stability + Settings/Codex Connection
+- [x] UX4-STEP-001: 스크롤 유지 및 설정/연동 요구사항 실패 테스트 추가
+- [x] UX4-STEP-002: 모든 주요 폼 리다이렉트 앵커 및 스크롤 복원 로직 구현
+- [x] UX4-STEP-003: 설정 탭 UI + Codex 연결/해제 라우트 + 상태 표시 구현
+- [x] UX4-STEP-004: 연결된 Codex 계정 정보를 crawler AI 요약/제목 생성 경로로 전달
+- [x] UX4-STEP-005: 타입체크/테스트 반복 실행 및 회귀 확인
+
+### UX4 Test Cases
+- [x] TC-UX4-FE-001: 폼 제출 전후 스크롤 복원 스크립트가 렌더링됨
+- [x] TC-UX4-FE-002: 설정 탭(일반/CLI/OAuth/API/채널)과 Codex 연결 폼이 렌더링됨
+- [x] TC-UX4-API-001: `/settings/codex/connect`가 연결 상태를 저장하고 루트에 반영
+- [x] TC-UX4-API-002: `/settings/codex/disconnect`가 연결 상태를 해제하고 루트에 반영
+- [x] TC-UX4-API-003: 연결된 Codex 계정 정보(apiKey/model)가 today-draft crawler 호출에 전달됨

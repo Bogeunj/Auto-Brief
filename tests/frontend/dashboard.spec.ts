@@ -61,6 +61,25 @@ describe("frontend dashboard", () => {
     expect(html).toContain("컴플라이언스 실패");
   });
 
+  it("TC-UX4-FE-001 renders script to preserve scroll position on form submit", () => {
+    const html = renderDashboard(createDefaultFrontendState());
+
+    expect(html).toContain("sessionStorage.setItem('ops-scroll-y'");
+    expect(html).toContain("window.scrollTo(0, parsedY)");
+  });
+
+  it("TC-UX4-FE-002 renders settings tabs and codex connect form", () => {
+    const html = renderDashboard(createDefaultFrontendState());
+
+    expect(html).toContain("⚙️ 설정");
+    expect(html).toContain("일반 설정");
+    expect(html).toContain("CLI 도구");
+    expect(html).toContain("OAuth 인증");
+    expect(html).toContain("API 연동");
+    expect(html).toContain("채널 메시지");
+    expect(html).toContain("action=\"/settings/codex/connect\"");
+  });
+
   it("renders recent draft list", () => {
     const state = createDefaultFrontendState();
     state.recentPosts = [

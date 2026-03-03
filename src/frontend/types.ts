@@ -30,6 +30,22 @@ export interface FrontendTopicGroup {
   }[];
 }
 
+export interface FrontendCliToolStatus {
+  name: string;
+  version: string;
+  installStatus: string;
+  authStatus: string;
+  modelStatus: string;
+}
+
+export interface FrontendSettingsState {
+  codexConnected: boolean;
+  codexAccountLabel?: string;
+  codexModel?: string;
+  codexMaskedKey?: string;
+  cliTools: FrontendCliToolStatus[];
+}
+
 export interface FrontendState {
   pipelineCounts: {
     draft: number;
@@ -44,4 +60,5 @@ export interface FrontendState {
   selectedTopic: string;
   complianceTargetPostTitle?: string;
   todayDraft?: TodayDraft;
+  settings: FrontendSettingsState;
 }

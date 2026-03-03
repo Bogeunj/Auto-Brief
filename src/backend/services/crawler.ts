@@ -29,6 +29,10 @@ export interface CrawlDraftOptions {
   articleFetcher?: (url: string) => Promise<string | undefined>;
   summarizer?: (input: SummarizerInput) => Promise<SummarizerOutput>;
   draftTitleGenerator?: (input: DraftTitleInput) => Promise<string | undefined>;
+  openAiConfig?: {
+    apiKey: string;
+    model: string;
+  };
 }
 
 interface OpenAiResponse {
@@ -270,13 +274,20 @@ const defaultArticleFetcher = async (url: string): Promise<string | undefined> =
   }
 };
 
-const requestOpenAiJson = async <T>(systemPrompt: string, userPayload: unknown): Promise<T | undefined> => {
-  const apiKey = process.env.OPENAI_API_KEY;
+const requestOpenAiJson = async <T>(
+  systemPrompt: string,
+  userPayload: unknown,
+  openAiConfig?: {
+    apiKey: string;
+    model: string;
+  }
+): Promise<T | undefined> => {
+  const apiKey = openAiConfig?.apiKey ?? process.env.OPENAI_API_KEY;
   if (!apiKey) {
     return undefined;
   }
 
-  const model = process.env.OPENAI_MODEL ?? "gpt-4o-mini";
+  const model = openAiConfig?.model ?? process.env.OPENAI_MODEL ?? "gpt-4o-mini";
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 7000);
 
@@ -323,7 +334,13 @@ const requestOpenAiJson = async <T>(systemPrompt: string, userPayload: unknown):
   }
 };
 
-const summarizeWithAi = async (input: SummarizerInput): Promise<SummarizerOutput | undefined> => {
+const summarizeWithAi = async (
+  input: SummarizerInput,
+  openAiConfig?: {
+    apiKey: string;
+    model: string;
+  }
+): Promise<SummarizerOutput | undefined> => {
   const material = input.item.articleText ?? input.item.snippet ?? input.item.title;
   if (material.trim().length === 0) {
     return undefined;
@@ -341,7 +358,8 @@ const summarizeWithAi = async (input: SummarizerInput): Promise<SummarizerOutput
       sourceUrl: input.item.url,
       publishedAt: input.item.publishedAt,
       articleText: material
-    }
+    },
+    openAiConfig
   );
 
   if (!result?.sourceTitle || !Array.isArray(result.bullets) || !result.conclusion) {
@@ -360,8 +378,14 @@ const summarizeWithAi = async (input: SummarizerInput): Promise<SummarizerOutput
   };
 };
 
-const defaultSummarizer = async (input: SummarizerInput): Promise<SummarizerOutput> => {
-  const ai = await summarizeWithAi(input);
+const defaultSummarizer = async (
+  input: SummarizerInput,
+  openAiConfig?: {
+    apiKey: string;
+    model: string;
+  }
+): Promise<SummarizerOutput> => {
+  const ai = await summarizeWithAi(input, openAiConfig);
   if (ai) {
     return ai;
   }
@@ -374,7 +398,13 @@ const defaultSummarizer = async (input: SummarizerInput): Promise<SummarizerOutp
   };
 };
 
-const generateAiDraftTitle = async (input: DraftTitleInput): Promise<string | undefined> => {
+const generateAiDraftTitle = async (
+  input: DraftTitleInput,
+  openAiConfig?: {
+    apiKey: string;
+    model: string;
+  }
+): Promise<string | undefined> => {
   const compactItems = input.items
     .slice(0, 6)
     .map((item) => (item.articleText ?? item.snippet ?? item.title).slice(0, 600))
@@ -390,7 +420,8 @@ const generateAiDraftTitle = async (input: DraftTitleInput): Promise<string | un
       topic: input.topic,
       date: input.date,
       sourceTexts: compactItems
-    }
+    },
+    openAiConfig
   );
 
   const title = result?.title?.trim();
@@ -540,8 +571,11 @@ export const crawlAndDraftTodayPost = async (
 
   const limitedItems = items.slice(0, 8);
   const articleFetcher = options.articleFetcher ?? defaultArticleFetcher;
-  const summarizer = options.summarizer ?? defaultSummarizer;
-  const draftTitleGenerator = options.draftTitleGenerator ?? generateAiDraftTitle;
+  const summarizer =
+    options.summarizer ?? ((input: SummarizerInput) => defaultSummarizer(input, options.openAiConfig));
+  const draftTitleGenerator =
+    options.draftTitleGenerator ??
+    ((input: DraftTitleInput) => generateAiDraftTitle(input, options.openAiConfig));
 
   const enrichedItems = await Promise.all(
     limitedItems.map(async (item): Promise<EnrichedNewsItem> => {

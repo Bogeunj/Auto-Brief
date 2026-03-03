@@ -11,6 +11,7 @@ import { buildDashboardSummary } from "./services/dashboard.js";
 import { runComplianceChecks } from "./services/compliance.js";
 import { crawlAndDraftTodayPost as crawlAndDraftTodayPostDefault } from "./services/crawler.js";
 import { evaluateClaimEvidence } from "./services/evidence.js";
+import { createAppSettingsStore } from "./services/settingsStore.js";
 import {
   DEFAULT_LINK_BOUNDS,
   recommendInternalLinks
@@ -41,8 +42,17 @@ const parseBody = <TSchema extends ZodTypeAny>(
 };
 
 interface BuildAppOptions {
-  crawlAndDraftTodayPost?: (topic: DraftTopic) => Promise<TodayDraft>;
+  crawlAndDraftTodayPost?: (
+    topic: DraftTopic,
+    context?: {
+      openAiConfig?: {
+        apiKey: string;
+        model: string;
+      };
+    }
+  ) => Promise<TodayDraft>;
   archiveDir?: string;
+  settingsFilePath?: string;
 }
 
 const topicSchema = z.string().refine((value) => isValidTopic(value), {
@@ -52,9 +62,20 @@ const topicSchema = z.string().refine((value) => isValidTopic(value), {
 export const buildApp = (options: BuildAppOptions = {}) => {
   const app = express();
   const store = new InMemoryStore();
-  const crawlAndDraft = options.crawlAndDraftTodayPost ?? ((topic: DraftTopic) => crawlAndDraftTodayPostDefault(topic));
+  const crawlAndDraft =
+    options.crawlAndDraftTodayPost ??
+    ((topic: DraftTopic, context) =>
+      crawlAndDraftTodayPostDefault(topic, undefined, undefined, {
+        openAiConfig: context?.openAiConfig
+      }));
   const archive = createBriefingArchive(
     options.archiveDir ?? resolve(process.cwd(), "data", "briefings")
+  );
+  const settingsStore = createAppSettingsStore(
+    options.settingsFilePath ??
+      (options.archiveDir
+        ? `${options.archiveDir.replace(/\/+$/, "")}-settings.json`
+        : resolve(process.cwd(), "data", "settings.json"))
   );
   let latestTodayDraft: TodayDraft | undefined;
   let latestDraftPostId: string | undefined;
@@ -68,7 +89,14 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     topic: DraftTopic
   ): Promise<{ draft: TodayDraft; postId: string; briefingId: string }> => {
     const resolvedTopic = resolveTopic(topic);
-    const crawledDraft = await crawlAndDraft(topic);
+    const appSettings = await settingsStore.read();
+    const openAiConfig = appSettings.codexConnection
+      ? {
+          apiKey: appSettings.codexConnection.apiKey,
+          model: appSettings.codexConnection.model
+        }
+      : undefined;
+    const crawledDraft = await crawlAndDraft(topic, { openAiConfig });
     const draft: TodayDraft = {
       ...crawledDraft,
       topic,
@@ -129,8 +157,49 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     });
   };
 
+  const maskApiKey = (apiKey: string): string => {
+    if (apiKey.length <= 10) {
+      return "********";
+    }
+    return `${apiKey.slice(0, 6)}...${apiKey.slice(-4)}`;
+  };
+
+  const buildCliTools = (codexConnected: boolean, codexModel?: string) => [
+    {
+      name: "Claude Code",
+      version: "미설치",
+      installStatus: "미설치",
+      authStatus: "미설치",
+      modelStatus: "모델 목록 없음"
+    },
+    {
+      name: "Codex CLI",
+      version: "codex-cli 0.106.0",
+      installStatus: "설치됨",
+      authStatus: codexConnected ? "인증됨" : "미연결",
+      modelStatus: codexConnected ? codexModel ?? "모델 목록 없음" : "모델 목록 없음"
+    },
+    {
+      name: "Gemini CLI",
+      version: "미설치",
+      installStatus: "미설치",
+      authStatus: "미설치",
+      modelStatus: "모델 목록 없음"
+    },
+    {
+      name: "OpenCode",
+      version: "1.2.15",
+      installStatus: "설치됨",
+      authStatus: "인증됨",
+      modelStatus: "모델 목록 없음"
+    }
+  ];
+
   const buildFrontendState = async (): Promise<FrontendState> => {
     const archivedBriefings = await archive.list();
+    const appSettings = await settingsStore.read();
+    const codexConnection = appSettings.codexConnection;
+    const codexConnected = Boolean(codexConnection?.apiKey);
 
     if (archivedBriefings.length > 0 && !latestBriefingId) {
       latestBriefingId = archivedBriefings[0].id;
@@ -198,7 +267,14 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       })),
       selectedTopic: latestSelectedTopic,
       complianceTargetPostTitle,
-      todayDraft: latestTodayDraft
+      todayDraft: latestTodayDraft,
+      settings: {
+        codexConnected,
+        codexAccountLabel: codexConnection?.accountLabel,
+        codexModel: codexConnection?.model,
+        codexMaskedKey: codexConnection ? maskApiKey(codexConnection.apiKey) : undefined,
+        cliTools: buildCliTools(codexConnected, codexConnection?.model)
+      }
     };
   };
 
@@ -218,7 +294,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     try {
       await generateTodayDraft(parsed.data);
-      res.redirect(303, "/");
+      res.redirect(303, "/#today-draft-generator");
     } catch (error) {
       res.status(502).send((error as Error).message);
     }
@@ -226,13 +302,13 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
   app.post("/compliance/run-latest", async (_req, res) => {
     if (!latestDraftPostId) {
-      res.redirect(303, "/");
+      res.redirect(303, "/#compliance-panel");
       return;
     }
 
     const post = store.getPost(latestDraftPostId);
     if (!post) {
-      res.redirect(303, "/");
+      res.redirect(303, "/#compliance-panel");
       return;
     }
 
@@ -246,7 +322,39 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     await syncBriefingStatusByPostId(post.id, nextStatus);
 
-    res.redirect(303, "/");
+    res.redirect(303, "/#compliance-panel");
+  });
+
+  app.post("/settings/codex/connect", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        accountLabel: z.string().trim().optional(),
+        apiKey: z.string().min(1),
+        model: z.string().min(1)
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    await settingsStore.connectCodex({
+      accountLabel: body.accountLabel || "codex-main",
+      apiKey: body.apiKey,
+      model: body.model
+    });
+
+    res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/codex/disconnect", async (_req, res) => {
+    await settingsStore.disconnectCodex();
+    res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/tools/refresh", async (_req, res) => {
+    res.redirect(303, "/#settings-panel");
   });
 
   app.post("/api/drafts/today", async (req, res) => {
