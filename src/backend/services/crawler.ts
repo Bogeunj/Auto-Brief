@@ -1,8 +1,11 @@
 import type { CrawledNewsItem, DraftTopic, TodayDraft } from "../../shared/types.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { resolveTopic } from "./topicCatalog.js";
 
 type DraftEntry = TodayDraft["entries"][number];
 type EnrichedNewsItem = CrawledNewsItem & { articleText?: string };
+const execFileAsync = promisify(execFile);
 
 export interface SummarizerInput {
   topic: DraftTopic;
@@ -43,12 +46,23 @@ interface OpenAiResponse {
   }[];
 }
 
+interface GeminiCliResponse {
+  response?: string;
+}
+
 const decodeXml = (value: string): string =>
   value
     .replaceAll("&amp;", "&")
     .replaceAll("&lt;", "<")
     .replaceAll("&gt;", ">")
     .replaceAll("&quot;", '"')
+    .replaceAll("&nbsp;", " ")
+    .replaceAll("&bull;", " ")
+    .replaceAll("&middot;", " ")
+    .replaceAll("&lsquo;", "'")
+    .replaceAll("&rsquo;", "'")
+    .replaceAll("&ldquo;", '"')
+    .replaceAll("&rdquo;", '"')
     .replaceAll("&#39;", "'");
 
 const stripHtml = (value: string): string => value.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
@@ -86,6 +100,49 @@ const normalizeHeadline = (title: string): string =>
     .replace(/\s+/g, " ")
     .trim();
 
+const normalizeForSimilarity = (value: string): string =>
+  value
+    .toLowerCase()
+    .replace(/\[[^\]]+\]/g, " ")
+    .replace(/[^0-9a-zA-Z\u3131-\u318E\uAC00-\uD7A3]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const tokenizeKoreanText = (value: string): string[] =>
+  normalizeForSimilarity(value)
+    .split(" ")
+    .map((token) => token.trim())
+    .filter((token) => token.length >= 2);
+
+const titleLooksCopied = (candidate: string, original: string): boolean => {
+  const normalizedCandidate = normalizeForSimilarity(candidate);
+  const normalizedOriginal = normalizeForSimilarity(original);
+
+  if (!normalizedCandidate || !normalizedOriginal) {
+    return false;
+  }
+
+  if (normalizedCandidate === normalizedOriginal) {
+    return true;
+  }
+
+  if (
+    normalizedCandidate.includes(normalizedOriginal) ||
+    normalizedOriginal.includes(normalizedCandidate)
+  ) {
+    return true;
+  }
+
+  const originalTokens = new Set(tokenizeKoreanText(original));
+  const candidateTokens = tokenizeKoreanText(candidate);
+  if (candidateTokens.length === 0 || originalTokens.size === 0) {
+    return false;
+  }
+
+  const overlapCount = candidateTokens.filter((token) => originalTokens.has(token)).length;
+  return overlapCount / candidateTokens.length >= 0.8;
+};
+
 const toSentences = (value: string): string[] =>
   value
     .split(/(?<=[.!?])\s+|(?<=다\.)\s+/)
@@ -99,6 +156,22 @@ const sanitizePrefix = (value: string): string =>
     .replace(/^\s*\d+\.\s*/, "")
     .replace(/\s+/g, " ")
     .trim();
+
+const sanitizeSentence = (value: string): string =>
+  sanitizePrefix(value)
+    .replace(/^['"“”‘’]+|['"“”‘’]+$/g, "")
+    .replace(/\s*원문 보기\s*/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const ensureSentenceEnding = (value: string): string => {
+  const trimmed = sanitizeSentence(value);
+  if (!trimmed) {
+    return "";
+  }
+
+  return /[.!?。]$|다\.$/.test(trimmed) ? trimmed : `${trimmed}.`;
+};
 
 const fallbackBody = (): string =>
   [
@@ -129,25 +202,49 @@ const buildDefaultBullets = (item: EnrichedNewsItem): [string, string, string] =
   ];
   const title = normalizeHeadline(item.title);
 
-  const bulletOne = sanitizePrefix(sentencePool[0] ?? title);
-  const bulletTwo = sanitizePrefix(
-    sentencePool[1] ?? `${title}와 연결된 핵심 수치와 공식 발언을 함께 확인합니다.`
-  );
-  const bulletThree = sanitizePrefix(
-    sentencePool[2] ?? "후속 발표 일정과 시장 반응 변화를 이어서 점검합니다."
-  );
+  const deduped = sentencePool
+    .map((sentence) => ensureSentenceEnding(sentence))
+    .filter((sentence, index, array) => sentence.length > 18 && array.indexOf(sentence) === index);
+
+  const bulletOne = deduped[0] ?? ensureSentenceEnding(item.snippet ?? title);
+  const bulletTwo =
+    deduped[1] ??
+    ensureSentenceEnding(`${title}에서 확인해야 할 배경과 수급 흐름을 함께 정리합니다`);
+  const bulletThree =
+    deduped[2] ??
+    ensureSentenceEnding("향후 변수와 시장 반응이 이어지는지 추가 확인이 필요합니다");
 
   return [bulletOne, bulletTwo, bulletThree];
 };
 
+const buildDefaultSourceTitle = (item: EnrichedNewsItem): string => {
+  const sentencePool = [
+    ...toSentences(item.articleText ?? ""),
+    ...toSentences(item.snippet ?? "")
+  ];
+  const basis = sanitizeSentence(sentencePool[0] ?? item.snippet ?? item.title);
+  const headline = normalizeHeadline(item.title);
+
+  if (!basis) {
+    return headline;
+  }
+
+  const candidate = basis.replace(/[.!?。]$/g, "").slice(0, 42).trim();
+  if (candidate.length < 10 || titleLooksCopied(candidate, headline)) {
+    return headline;
+  }
+
+  return candidate;
+};
+
 const buildDefaultConclusion = (item: EnrichedNewsItem, bullets: [string, string, string]): string => {
-  const title = normalizeHeadline(item.title);
-  const basis = bullets[1] || bullets[0] || title;
-  return `${basis} 흐름이 이어지는지 ${item.source} 후속 보도를 추가 확인할 필요가 있습니다.`;
+  const title = buildDefaultSourceTitle(item);
+  const basis = sanitizeSentence(bullets[1] || bullets[0] || title);
+  return `${basis}의 연장선에서 실제 수급과 후속 발표가 이어지는지 ${item.source} 보도를 더 확인해야 합니다.`;
 };
 
 const toSummaryEntry = (item: EnrichedNewsItem): DraftEntry => {
-  const sourceTitle = normalizeHeadline(item.title);
+  const sourceTitle = buildDefaultSourceTitle(item);
   const bullets = buildDefaultBullets(item);
 
   return {
@@ -231,17 +328,174 @@ const isSkippableArticleHost = (url: string): boolean => {
 };
 
 const extractArticleText = (html: string): string =>
-  html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  (() => {
+    const cleanedHtml = html
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ");
+
+    const metaMatches = [
+      ...cleanedHtml.matchAll(/<meta[^>]+(?:name|property)=["'](?:description|og:description)["'][^>]+content=["']([\s\S]*?)["'][^>]*>/gi)
+    ];
+    const paragraphMatches = [...cleanedHtml.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)];
+
+    const rawCandidates = [
+      ...metaMatches.map((match) => stripHtml(decodeXml(match[1]))),
+      ...paragraphMatches.map((match) => stripHtml(decodeXml(match[1])))
+    ];
+
+    const blockedPatterns = [
+      /로그인|회원가입|구독신청|광고문의|기사제보|댓글|본문 바로가기|전체메뉴|URL복사/i,
+      /페이스북|카카오톡|네이버밴드|트위터|인쇄하기|저작권|무단 전재|재배포/i,
+      /Internet Explorer|브라우저 사용을 권장|헤더 바로가기|푸터 바로가기|온에어|편성표/i
+    ];
+
+    const candidates = rawCandidates
+      .map((candidate) => candidate.replace(/\s+/g, " ").trim())
+      .filter((candidate) => candidate.length >= 40)
+      .filter((candidate) => !blockedPatterns.some((pattern) => pattern.test(candidate)))
+      .filter((candidate, index, array) => array.indexOf(candidate) === index);
+
+    if (candidates.length > 0) {
+      return candidates.slice(0, 12).join(" ");
+    }
+
+    return stripHtml(decodeXml(cleanedHtml)).replace(/\s+/g, " ").trim();
+  })();
+
+const decodeHtmlResponse = async (response: Response): Promise<string> => {
+  const buffer = await response.arrayBuffer();
+  const contentType = response.headers.get("content-type") ?? "";
+  const charset = /charset=([^;]+)/i.exec(contentType)?.[1]?.trim().toLowerCase();
+
+  const decodeWith = (label: string): string => {
+    try {
+      return new TextDecoder(label).decode(buffer);
+    } catch {
+      return "";
+    }
+  };
+
+  const preferred = charset ? decodeWith(charset) : "";
+  if (preferred && !preferred.includes("�")) {
+    return preferred;
+  }
+
+  const utf8 = decodeWith("utf-8");
+  if (!utf8.includes("�")) {
+    return utf8;
+  }
+
+  const eucKr = decodeWith("euc-kr");
+  if (eucKr && eucKr.split("�").length < utf8.split("�").length) {
+    return eucKr;
+  }
+
+  return eucKr || utf8 || preferred;
+};
+
+const extractGoogleNewsArticleId = (url: string): string | undefined => {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname !== "news.google.com") {
+      return undefined;
+    }
+
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (parts.length < 2 || parts[parts.length - 2] !== "articles") {
+      return undefined;
+    }
+
+    return parts[parts.length - 1];
+  } catch {
+    return undefined;
+  }
+};
+
+const decodeGoogleNewsUrl = async (url: string): Promise<string | undefined> => {
+  const articleId = extractGoogleNewsArticleId(url);
+  if (!articleId) {
+    return undefined;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 7000);
+
+  try {
+    const detailResponse = await fetch(`https://news.google.com/rss/articles/${articleId}`, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; BriefingBot/1.0; +https://local.dev)"
+      }
+    });
+
+    if (!detailResponse.ok) {
+      return undefined;
+    }
+
+    const detailHtml = await detailResponse.text();
+    const tsMatch = /data-n-a-ts="([^"]+)"/.exec(detailHtml);
+    const sgMatch = /data-n-a-sg="([^"]+)"/.exec(detailHtml);
+    if (!tsMatch?.[1] || !sgMatch?.[1]) {
+      return undefined;
+    }
+
+    const articlesReq = [
+      "Fbv4je",
+      `[
+        \"garturlreq\",
+        [[\"X\",\"X\",[\"X\",\"X\"],null,null,1,1,\"US:en\",null,1,null,null,null,null,null,0,1],\"X\",\"X\",1,[1,1,1],1,1,null,0,0,null,0],
+        \"${articleId}\",
+        ${tsMatch[1]},
+        \"${sgMatch[1]}\"
+      ]`.replace(/\s+/g, "")
+    ];
+
+    const decodeResponse = await fetch("https://news.google.com/_/DotsSplashUi/data/batchexecute", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+        "User-Agent": "Mozilla/5.0 (compatible; BriefingBot/1.0; +https://local.dev)"
+      },
+      body: new URLSearchParams({
+        "f.req": JSON.stringify([[articlesReq]])
+      })
+    });
+
+    if (!decodeResponse.ok) {
+      return undefined;
+    }
+
+    const text = await decodeResponse.text();
+    const payload = text.split("\n\n")[1];
+    if (!payload) {
+      return undefined;
+    }
+
+    const rows = JSON.parse(payload) as [string, string, string][];
+    const rawResult = rows.find((row) => row[0] === "wrb.fr" && row[1] === "Fbv4je")?.[2];
+    if (!rawResult) {
+      return undefined;
+    }
+
+    const decoded = (JSON.parse(rawResult) as [string, string])[1]?.trim();
+    return decoded.startsWith("http") ? decoded : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timeout);
+  }
+};
 
 const defaultArticleFetcher = async (url: string): Promise<string | undefined> => {
   if (isSkippableArticleHost(url)) {
+    return undefined;
+  }
+
+  const targetUrl = (await decodeGoogleNewsUrl(url)) ?? url;
+
+  if (isSkippableArticleHost(targetUrl)) {
     return undefined;
   }
 
@@ -249,7 +503,7 @@ const defaultArticleFetcher = async (url: string): Promise<string | undefined> =
   const timeout = setTimeout(() => controller.abort(), 5000);
 
   try {
-    const response = await fetch(url, {
+    const response = await fetch(targetUrl, {
       signal: controller.signal,
       headers: {
         "User-Agent": "Mozilla/5.0 (compatible; BriefingBot/1.0; +https://local.dev)"
@@ -260,7 +514,7 @@ const defaultArticleFetcher = async (url: string): Promise<string | undefined> =
       return undefined;
     }
 
-    const html = await response.text();
+    const html = await decodeHtmlResponse(response);
     const text = extractArticleText(html).slice(0, 7000);
     if (text.length < 120) {
       return undefined;
@@ -334,6 +588,66 @@ const requestOpenAiJson = async <T>(
   }
 };
 
+const requestGeminiCliJson = async <T>(
+  systemPrompt: string,
+  userPayload: unknown
+): Promise<T | undefined> => {
+  if (process.env.NODE_ENV === "test") {
+    return undefined;
+  }
+
+  const prompt = [
+    systemPrompt,
+    "반드시 JSON만 반환하고 markdown 코드펜스를 쓰지 마라.",
+    JSON.stringify(userPayload)
+  ].join("\n\n");
+
+  try {
+    const { stdout } = await execFileAsync(
+      "gemini",
+      [
+        "-p",
+        prompt,
+        "--output-format",
+        "json",
+        "-m",
+        process.env.GEMINI_MODEL ?? "gemini-2.5-flash",
+      ],
+      {
+        timeout: 30000,
+        maxBuffer: 1024 * 1024
+      }
+    );
+
+    const parsed = JSON.parse(stdout) as GeminiCliResponse;
+    const rawResponse = parsed.response?.trim();
+    if (!rawResponse) {
+      return undefined;
+    }
+
+    const cleanedResponse = rawResponse.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+    return JSON.parse(cleanedResponse) as T;
+  } catch {
+    return undefined;
+  }
+};
+
+const requestAiJson = async <T>(
+  systemPrompt: string,
+  userPayload: unknown,
+  openAiConfig?: {
+    apiKey: string;
+    model: string;
+  }
+): Promise<T | undefined> => {
+  const openAiResult = await requestOpenAiJson<T>(systemPrompt, userPayload, openAiConfig);
+  if (openAiResult) {
+    return openAiResult;
+  }
+
+  return requestGeminiCliJson<T>(systemPrompt, userPayload);
+};
+
 const summarizeWithAi = async (
   input: SummarizerInput,
   openAiConfig?: {
@@ -346,14 +660,22 @@ const summarizeWithAi = async (
     return undefined;
   }
 
-  const result = await requestOpenAiJson<{
+  const result = await requestAiJson<{
     sourceTitle?: string;
     bullets?: string[];
     conclusion?: string;
   }>(
-    "너는 한국어 뉴스 브리핑 편집자다. 입력된 원문을 바탕으로 JSON만 반환한다. schema: {sourceTitle:string, bullets:string[3], conclusion:string}",
+    [
+      "너는 한국어 뉴스 브리핑 편집자다.",
+      "기사 원문을 직접 읽고 원문 제목을 베껴 쓰지 말고 새 제목과 3줄 요약을 작성한다.",
+      "sourceTitle은 기사 핵심을 재서술한 14~28자 한국어 제목이어야 한다.",
+      "bullets는 서로 겹치지 않는 3개의 완결형 문장이고 각 문장은 기사 사실에 근거해야 한다.",
+      "conclusion은 단정적 전망 대신 핵심 관전 포인트를 한 문장으로 정리한다.",
+      "반드시 JSON만 반환한다. schema: {sourceTitle:string, bullets:string[3], conclusion:string}"
+    ].join(" "),
     {
       topic: input.topic,
+      originalTitle: input.item.title,
       sourceName: input.item.source,
       sourceUrl: input.item.url,
       publishedAt: input.item.publishedAt,
@@ -366,15 +688,25 @@ const summarizeWithAi = async (
     return undefined;
   }
 
+  const cleanedTitle = sanitizePrefix(result.sourceTitle);
+  if (cleanedTitle.length < 8 || titleLooksCopied(cleanedTitle, input.item.title)) {
+    return undefined;
+  }
+
   const bulletCandidate = result.bullets.slice(0, 3).map((entry) => String(entry));
   if (bulletCandidate.length < 3) {
     return undefined;
   }
 
+  const cleanedBullets = bulletCandidate.map((entry) => ensureSentenceEnding(entry));
+  if (cleanedBullets.some((entry) => entry.length < 12)) {
+    return undefined;
+  }
+
   return {
-    sourceTitle: sanitizePrefix(result.sourceTitle),
-    bullets: [bulletCandidate[0], bulletCandidate[1], bulletCandidate[2]],
-    conclusion: sanitizePrefix(result.conclusion)
+    sourceTitle: cleanedTitle,
+    bullets: [cleanedBullets[0], cleanedBullets[1], cleanedBullets[2]],
+    conclusion: ensureSentenceEnding(result.conclusion)
   };
 };
 
@@ -414,11 +746,17 @@ const generateAiDraftTitle = async (
     return undefined;
   }
 
-  const result = await requestOpenAiJson<{ title?: string }>(
-    "너는 데일리 뉴스 브리핑 제목을 만드는 편집자다. 입력 원문을 읽고 중복 표현 없이 28자 내외의 한국어 제목을 JSON으로 반환한다. schema: {title:string}",
+  const result = await requestAiJson<{ title?: string }>(
+    [
+      "너는 데일리 뉴스 브리핑 제목을 만드는 편집자다.",
+      "입력 원문을 읽고 기사 제목을 그대로 복사하지 말고 오늘의 공통 흐름을 18~32자 한국어 제목으로 다시 쓴다.",
+      "과장 표현, 물음표형 낚시 제목, 매체명 반복을 금지한다.",
+      "반드시 JSON만 반환한다. schema: {title:string}"
+    ].join(" "),
     {
       topic: input.topic,
       date: input.date,
+      originalTitles: input.items.map((item) => item.title),
       sourceTexts: compactItems
     },
     openAiConfig
@@ -429,7 +767,17 @@ const generateAiDraftTitle = async (
     return undefined;
   }
 
-  return title.replace(/^\[\d{4}-\d{2}-\d{2}\]\s*/, "").trim();
+  const cleanedTitle = title.replace(/^\[\d{4}-\d{2}-\d{2}\]\s*/, "").trim();
+  if (cleanedTitle.length < 8) {
+    return undefined;
+  }
+
+  const copiedCount = input.items.filter((item) => titleLooksCopied(cleanedTitle, item.title)).length;
+  if (copiedCount >= Math.max(1, Math.ceil(input.items.length / 2))) {
+    return undefined;
+  }
+
+  return cleanedTitle;
 };
 
 const resolveEntry = async (

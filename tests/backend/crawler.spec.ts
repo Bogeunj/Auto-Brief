@@ -47,9 +47,9 @@ describe("crawler service", () => {
     const draft = buildTodayDraft("market:crypto:bitcoin", items, "2026-03-03T10:00:00.000Z");
 
     expect(draft.title).toContain("비트코인");
-    expect(draft.body).toContain("## 1. [제목] Bitcoin rises 3%");
+    expect(draft.body).toContain("## 1. [제목] Bitcoin climbed as risk appetite improved");
     expect(draft.body).toContain("결론:");
-    expect(draft.body).toContain("Bitcoin rises 3%");
+    expect(draft.body).toContain("Traders reacted to ETF flows.");
     expect(draft.sources).toHaveLength(2);
     expect(draft.entries).toHaveLength(2);
     expect(draft.entries[0].bullets).toHaveLength(3);
@@ -67,6 +67,13 @@ describe("crawler service", () => {
     const draft = buildTodayDraft("market:crypto:bitcoin", parseRssItems(SAMPLE_RSS), "2026-03-03T10:00:00.000Z");
 
     expect(draft.entries[0].conclusion.includes("보도는")).toBe(false);
+  });
+
+  it("TC-UX3-CRAWL-000 rewrites fallback source title from article text when possible", () => {
+    const draft = buildTodayDraft("market:crypto:bitcoin", parseRssItems(SAMPLE_RSS), "2026-03-03T10:00:00.000Z");
+
+    expect(draft.entries[0].sourceTitle).toBe("Bitcoin climbed as risk appetite improved");
+    expect(draft.entries[0].sourceTitle).not.toBe("Bitcoin rises 3%");
   });
 
   it("crawls topic RSS and generates draft with mocked fetcher", async () => {
