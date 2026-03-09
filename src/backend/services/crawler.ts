@@ -32,10 +32,14 @@ export interface CrawlDraftOptions {
   articleFetcher?: (url: string) => Promise<string | undefined>;
   summarizer?: (input: SummarizerInput) => Promise<SummarizerOutput>;
   draftTitleGenerator?: (input: DraftTitleInput) => Promise<string | undefined>;
-  openAiConfig?: {
-    apiKey: string;
-    model: string;
-  };
+  openAiConfig?: AiGenerationConfig;
+  sourceLimit?: number;
+}
+
+export interface AiGenerationConfig {
+  provider?: "codex" | "gemini";
+  apiKey?: string;
+  model: string;
 }
 
 interface OpenAiResponse {
@@ -531,10 +535,7 @@ const defaultArticleFetcher = async (url: string): Promise<string | undefined> =
 const requestOpenAiJson = async <T>(
   systemPrompt: string,
   userPayload: unknown,
-  openAiConfig?: {
-    apiKey: string;
-    model: string;
-  }
+  openAiConfig?: AiGenerationConfig
 ): Promise<T | undefined> => {
   const apiKey = openAiConfig?.apiKey ?? process.env.OPENAI_API_KEY;
   if (!apiKey) {
@@ -590,7 +591,8 @@ const requestOpenAiJson = async <T>(
 
 const requestGeminiCliJson = async <T>(
   systemPrompt: string,
-  userPayload: unknown
+  userPayload: unknown,
+  model?: string
 ): Promise<T | undefined> => {
   if (process.env.NODE_ENV === "test") {
     return undefined;
@@ -611,7 +613,7 @@ const requestGeminiCliJson = async <T>(
         "--output-format",
         "json",
         "-m",
-        process.env.GEMINI_MODEL ?? "gemini-2.5-flash",
+        model ?? process.env.GEMINI_MODEL ?? "gemini-2.5-flash"
       ],
       {
         timeout: 30000,
@@ -635,25 +637,27 @@ const requestGeminiCliJson = async <T>(
 const requestAiJson = async <T>(
   systemPrompt: string,
   userPayload: unknown,
-  openAiConfig?: {
-    apiKey: string;
-    model: string;
-  }
+  openAiConfig?: AiGenerationConfig
 ): Promise<T | undefined> => {
+  if (openAiConfig?.provider === "codex") {
+    return requestOpenAiJson<T>(systemPrompt, userPayload, openAiConfig);
+  }
+
+  if (openAiConfig?.provider === "gemini") {
+    return requestGeminiCliJson<T>(systemPrompt, userPayload, openAiConfig.model);
+  }
+
   const openAiResult = await requestOpenAiJson<T>(systemPrompt, userPayload, openAiConfig);
   if (openAiResult) {
     return openAiResult;
   }
 
-  return requestGeminiCliJson<T>(systemPrompt, userPayload);
+  return requestGeminiCliJson<T>(systemPrompt, userPayload, openAiConfig?.model);
 };
 
 const summarizeWithAi = async (
   input: SummarizerInput,
-  openAiConfig?: {
-    apiKey: string;
-    model: string;
-  }
+  openAiConfig?: AiGenerationConfig
 ): Promise<SummarizerOutput | undefined> => {
   const material = input.item.articleText ?? input.item.snippet ?? input.item.title;
   if (material.trim().length === 0) {
@@ -712,10 +716,7 @@ const summarizeWithAi = async (
 
 const defaultSummarizer = async (
   input: SummarizerInput,
-  openAiConfig?: {
-    apiKey: string;
-    model: string;
-  }
+  openAiConfig?: AiGenerationConfig
 ): Promise<SummarizerOutput> => {
   const ai = await summarizeWithAi(input, openAiConfig);
   if (ai) {
@@ -732,10 +733,7 @@ const defaultSummarizer = async (
 
 const generateAiDraftTitle = async (
   input: DraftTitleInput,
-  openAiConfig?: {
-    apiKey: string;
-    model: string;
-  }
+  openAiConfig?: AiGenerationConfig
 ): Promise<string | undefined> => {
   const compactItems = input.items
     .slice(0, 6)
@@ -884,13 +882,16 @@ export const parseRssItems = (rssXml: string): CrawledNewsItem[] => {
 export const buildTodayDraft = (
   topic: DraftTopic,
   items: CrawledNewsItem[],
-  nowIso: string = new Date().toISOString()
+  nowIso: string = new Date().toISOString(),
+  sourceLimit: number = 8
 ): TodayDraft => {
+  const limitedSourceCount = Math.min(10, Math.max(1, Math.trunc(sourceLimit)));
+
   if (items.length === 0) {
     return composeTodayDraft(topic, [], [], nowIso, defaultDraftTitle(topic, nowIso));
   }
 
-  const entries = items.slice(0, 8).map((item) => toSummaryEntry(item));
+  const entries = items.slice(0, limitedSourceCount).map((item) => toSummaryEntry(item));
   return composeTodayDraft(topic, items, entries, nowIso, defaultDraftTitle(topic, nowIso));
 };
 
@@ -914,10 +915,11 @@ export const crawlAndDraftTodayPost = async (
   const items = parseRssItems(rssXml);
 
   if (items.length === 0) {
-    return buildTodayDraft(topic, [], nowIso);
+    return buildTodayDraft(topic, [], nowIso, options.sourceLimit);
   }
 
-  const limitedItems = items.slice(0, 8);
+  const limitedSourceCount = Math.min(10, Math.max(1, Math.trunc(options.sourceLimit ?? 8)));
+  const limitedItems = items.slice(0, limitedSourceCount);
   const articleFetcher = options.articleFetcher ?? defaultArticleFetcher;
   const summarizer =
     options.summarizer ?? ((input: SummarizerInput) => defaultSummarizer(input, options.openAiConfig));

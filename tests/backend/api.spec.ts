@@ -640,9 +640,11 @@ describe("backend api", () => {
     let capturedContext:
       | {
           openAiConfig?: {
-            apiKey: string;
+            provider?: "codex" | "gemini";
+            apiKey?: string;
             model: string;
           };
+          sourceLimit?: number;
         }
       | undefined;
 
@@ -664,9 +666,11 @@ describe("backend api", () => {
         _topic,
         context?: {
           openAiConfig?: {
-            apiKey: string;
+            provider?: "codex" | "gemini";
+            apiKey?: string;
             model: string;
           };
+          sourceLimit?: number;
         }
       ) => {
         capturedContext = context;
@@ -690,9 +694,11 @@ describe("backend api", () => {
 
     expect(createDraft.status).toBe(303);
     expect(capturedContext?.openAiConfig).toEqual({
+      provider: "codex",
       apiKey: "sk-codex-test-123",
       model: "gpt-4o-mini"
     });
+    expect(capturedContext?.sourceLimit).toBe(6);
 
     await rm(tempArchiveDir, { recursive: true, force: true });
   });

@@ -38,11 +38,24 @@ export interface FrontendCliToolStatus {
   modelStatus: string;
 }
 
+export interface FrontendModelOption {
+  key: string;
+  label: string;
+  provider: "codex" | "gemini";
+  model: string;
+  connected: boolean;
+  disabledReason?: string;
+}
+
 export interface FrontendSettingsState {
   codexConnected: boolean;
   codexAccountLabel?: string;
   codexModel?: string;
   codexMaskedKey?: string;
+  activeBriefingModelKey?: string;
+  activeBriefingModelLabel?: string;
+  briefingModelOptions: FrontendModelOption[];
+  sourceLimit: number;
   cliTools: FrontendCliToolStatus[];
 }
 

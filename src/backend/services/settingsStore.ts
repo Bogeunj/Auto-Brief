@@ -9,8 +9,14 @@ export interface CodexConnection {
   updatedAt: string;
 }
 
+export interface BriefingPreferences {
+  modelKey?: string;
+  sourceLimit: number;
+}
+
 export interface AppSettings {
   codexConnection?: CodexConnection;
+  briefingPreferences?: BriefingPreferences;
 }
 
 const normalize = (input: unknown): AppSettings => {
@@ -26,27 +32,40 @@ const normalize = (input: unknown): AppSettings => {
       connectedAt?: unknown;
       updatedAt?: unknown;
     };
+    briefingPreferences?: {
+      modelKey?: unknown;
+      sourceLimit?: unknown;
+    };
   };
 
   const codex = maybe.codexConnection;
-  if (
-    !codex ||
-    typeof codex.accountLabel !== "string" ||
-    typeof codex.apiKey !== "string" ||
-    typeof codex.model !== "string" ||
-    typeof codex.connectedAt !== "string" ||
-    typeof codex.updatedAt !== "string"
-  ) {
-    return {};
-  }
+  const normalizedCodex =
+    codex &&
+    typeof codex.accountLabel === "string" &&
+    typeof codex.apiKey === "string" &&
+    typeof codex.model === "string" &&
+    typeof codex.connectedAt === "string" &&
+    typeof codex.updatedAt === "string"
+      ? {
+          accountLabel: codex.accountLabel,
+          apiKey: codex.apiKey,
+          model: codex.model,
+          connectedAt: codex.connectedAt,
+          updatedAt: codex.updatedAt
+        }
+      : undefined;
+
+  const preferences = maybe.briefingPreferences;
+  const sourceLimit =
+    preferences && typeof preferences.sourceLimit === "number" && preferences.sourceLimit >= 1
+      ? Math.min(10, Math.max(1, Math.trunc(preferences.sourceLimit)))
+      : 6;
 
   return {
-    codexConnection: {
-      accountLabel: codex.accountLabel,
-      apiKey: codex.apiKey,
-      model: codex.model,
-      connectedAt: codex.connectedAt,
-      updatedAt: codex.updatedAt
+    codexConnection: normalizedCodex,
+    briefingPreferences: {
+      modelKey: typeof preferences?.modelKey === "string" ? preferences.modelKey : undefined,
+      sourceLimit
     }
   };
 };
@@ -103,11 +122,26 @@ export const createAppSettingsStore = (filePath: string) => {
     return save(next);
   };
 
+  const updateBriefingPreferences = async (input: {
+    modelKey?: string;
+    sourceLimit: number;
+  }): Promise<AppSettings> => {
+    const existing = await read();
+    return save({
+      ...existing,
+      briefingPreferences: {
+        modelKey: input.modelKey,
+        sourceLimit: Math.min(10, Math.max(1, Math.trunc(input.sourceLimit)))
+      }
+    });
+  };
+
   return {
     filePath: resolvedPath,
     read,
     save,
     connectCodex,
-    disconnectCodex
+    disconnectCodex,
+    updateBriefingPreferences
   };
 };

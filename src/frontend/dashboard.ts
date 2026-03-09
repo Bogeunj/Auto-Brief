@@ -150,6 +150,25 @@ const styles = `
     margin-top: 10px;
   }
 
+  .briefing-controls {
+    border: 1px solid #d9e1ef;
+    border-radius: 12px;
+    background: #f9fbff;
+    padding: 12px;
+    margin-bottom: 12px;
+  }
+
+  .briefing-controls h3 {
+    margin: 0 0 8px;
+    font-size: 0.98rem;
+  }
+
+  .briefing-current {
+    margin: 6px 0 0;
+    color: var(--muted);
+    font-size: 0.88rem;
+  }
+
   .briefing-card {
     border: 1px solid #d5deea;
     border-radius: 12px;
@@ -348,6 +367,26 @@ const renderTopicOptions = (state: FrontendState): string =>
     )
     .join("");
 
+const renderModelOptions = (state: FrontendState): string =>
+  state.settings.briefingModelOptions
+    .map(
+      (option) =>
+        `<option value="${escapeHtml(option.key)}" ${
+          option.key === state.settings.activeBriefingModelKey ? "selected" : ""
+        } ${option.connected ? "" : "disabled"}>${escapeHtml(
+          option.connected ? option.label : `${option.label} (${option.disabledReason ?? "선택 불가"})`
+        )}</option>`
+    )
+    .join("");
+
+const renderSourceLimitOptions = (state: FrontendState): string =>
+  [3, 5, 6, 8, 10]
+    .map(
+      (count) =>
+        `<option value="${count}" ${count === state.settings.sourceLimit ? "selected" : ""}>${count}개</option>`
+    )
+    .join("");
+
 const renderPipelineStatus = (state: FrontendState): string => `
   <ul class="status-list">
     <li><span class="status-key">draft</span> (${state.pipelineCounts.draft}) - 오늘의 게시물 생성 직후 등록되는 검수 대기 문서</li>
@@ -531,6 +570,27 @@ export const createDefaultFrontendState = (): FrontendState => ({
   selectedTopic: "world:middle-east",
   settings: {
     codexConnected: false,
+    activeBriefingModelKey: undefined,
+    activeBriefingModelLabel: undefined,
+    sourceLimit: 6,
+    briefingModelOptions: [
+      {
+        key: "codex:gpt-4o-mini",
+        label: "Codex CLI · gpt-4o-mini",
+        provider: "codex",
+        model: "gpt-4o-mini",
+        connected: false,
+        disabledReason: "Codex API 키 미연결"
+      },
+      {
+        key: "gemini:gemini-2.5-flash",
+        label: "Gemini CLI · gemini-2.5-flash",
+        provider: "gemini",
+        model: "gemini-2.5-flash",
+        connected: false,
+        disabledReason: "Gemini OAuth 미확인"
+      }
+    ],
     cliTools: [
       {
         name: "Claude Code",
@@ -576,12 +636,33 @@ export const renderDashboard = (state: FrontendState): string => `
       <article class="ops-panel" id="today-draft-generator">
         <h2>오늘의 게시물 생성</h2>
         <p class="ops-note">대카테고리/소주제를 선택하면 출처별 [제목] + 3줄 요약 + 결론 형식으로 작성됩니다.</p>
+        <section class="briefing-controls">
+          <h3>브리핑 도출 조건</h3>
+          <form class="form-grid" method="post" action="/settings/briefing-preferences" data-return-anchor="#today-draft-generator">
+            <label for="briefing-model">AI 모델</label>
+            <select id="briefing-model" name="modelKey">${renderModelOptions(state)}</select>
+            <label for="briefing-source-limit">뉴스 개수</label>
+            <select id="briefing-source-limit" name="sourceLimit">${renderSourceLimitOptions(state)}</select>
+            <button type="submit">조건 저장</button>
+          </form>
+          <p class="briefing-current">현재 선택: ${escapeHtml(
+            state.settings.activeBriefingModelLabel ?? "연결된 모델 없음"
+          )} · 기사 ${escapeHtml(String(state.settings.sourceLimit))}개</p>
+        </section>
         <form id="today-draft-form" class="form-grid" method="post" action="/today-draft" data-return-anchor="#today-draft-generator">
+          <input type="hidden" name="modelKey" value="${escapeHtml(
+            state.settings.activeBriefingModelKey ?? ""
+          )}" />
+          <input type="hidden" name="sourceLimit" value="${escapeHtml(
+            String(state.settings.sourceLimit)
+          )}" />
           <label for="today-topic">주제 선택</label>
           <select id="today-topic" name="topic">
             ${renderTopicOptions(state)}
           </select>
-          <button id="start-topic-crawl" type="submit">시작</button>
+          <button id="start-topic-crawl" type="submit" ${
+            state.settings.activeBriefingModelKey ? "" : "disabled"
+          }>시작</button>
         </form>
         ${renderTodayDraft(state)}
       </article>

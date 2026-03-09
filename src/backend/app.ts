@@ -1,6 +1,8 @@
 import express, { type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import { resolve } from "node:path";
+import { promisify } from "node:util";
 import { z, type ZodTypeAny } from "zod";
 
 import { renderDashboard } from "../frontend/dashboard.js";
@@ -9,7 +11,10 @@ import type { DraftTopic, PostStatus, TodayDraft } from "../shared/types.js";
 import { createBriefingArchive, type PersistedBriefing } from "./services/briefingArchive.js";
 import { buildDashboardSummary } from "./services/dashboard.js";
 import { runComplianceChecks } from "./services/compliance.js";
-import { crawlAndDraftTodayPost as crawlAndDraftTodayPostDefault } from "./services/crawler.js";
+import {
+  crawlAndDraftTodayPost as crawlAndDraftTodayPostDefault,
+  type AiGenerationConfig
+} from "./services/crawler.js";
 import { evaluateClaimEvidence } from "./services/evidence.js";
 import { createAppSettingsStore } from "./services/settingsStore.js";
 import {
@@ -25,6 +30,7 @@ import {
   resolveTopic
 } from "./services/topicCatalog.js";
 import { InMemoryStore } from "./store.js";
+const execFileAsync = promisify(execFile);
 const parseBody = <TSchema extends ZodTypeAny>(
   schema: TSchema,
   req: Request,
@@ -45,19 +51,46 @@ interface BuildAppOptions {
   crawlAndDraftTodayPost?: (
     topic: DraftTopic,
     context?: {
-      openAiConfig?: {
-        apiKey: string;
-        model: string;
-      };
+      openAiConfig?: AiGenerationConfig;
+      sourceLimit?: number;
     }
   ) => Promise<TodayDraft>;
   archiveDir?: string;
   settingsFilePath?: string;
 }
 
+type BriefingProviderKey = "codex" | "gemini";
+
+interface ConnectedModelOption {
+  key: string;
+  label: string;
+  provider: BriefingProviderKey;
+  model: string;
+  connected: boolean;
+  disabledReason?: string;
+}
+
+interface ToolProbeState {
+  geminiInstalled: boolean;
+  geminiVersion?: string;
+  geminiConnected: boolean;
+  geminiModel?: string;
+  codexInstalled: boolean;
+  codexVersion?: string;
+}
+
 const topicSchema = z.string().refine((value) => isValidTopic(value), {
   message: "invalid topic"
 });
+
+const parseJsonFence = <T>(raw: string): T | undefined => {
+  const cleaned = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    return undefined;
+  }
+};
 
 export const buildApp = (options: BuildAppOptions = {}) => {
   const app = express();
@@ -66,7 +99,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     options.crawlAndDraftTodayPost ??
     ((topic: DraftTopic, context) =>
       crawlAndDraftTodayPostDefault(topic, undefined, undefined, {
-        openAiConfig: context?.openAiConfig
+        openAiConfig: context?.openAiConfig,
+        sourceLimit: context?.sourceLimit
       }));
   const archive = createBriefingArchive(
     options.archiveDir ?? resolve(process.cwd(), "data", "briefings")
@@ -81,22 +115,154 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   let latestDraftPostId: string | undefined;
   let latestBriefingId: string | undefined;
   let latestSelectedTopic: DraftTopic = DEFAULT_TOPIC;
+  let toolProbeCache: { value: ToolProbeState; checkedAt: number } | undefined;
+
+  const probeTools = async (forceRefresh = false): Promise<ToolProbeState> => {
+    if (process.env.NODE_ENV === "test") {
+      return {
+        geminiInstalled: false,
+        geminiConnected: false,
+        codexInstalled: true,
+        codexVersion: "codex-cli 0.106.0"
+      };
+    }
+
+    if (!forceRefresh && toolProbeCache && Date.now() - toolProbeCache.checkedAt < 30000) {
+      return toolProbeCache.value;
+    }
+
+    const nextState: ToolProbeState = {
+      geminiInstalled: false,
+      geminiConnected: false,
+      codexInstalled: false
+    };
+
+    try {
+      const { stdout } = await execFileAsync("gemini", ["--version"], { timeout: 5000 });
+      nextState.geminiInstalled = true;
+      nextState.geminiVersion = stdout.trim() || "gemini-cli";
+    } catch {
+      nextState.geminiInstalled = false;
+    }
+
+    if (nextState.geminiInstalled) {
+      try {
+        const { stdout } = await execFileAsync(
+          "gemini",
+          [
+            "-p",
+            'Return only JSON: {"ok":true}',
+            "--output-format",
+            "json",
+            "-m",
+            process.env.GEMINI_MODEL ?? "gemini-2.5-flash"
+          ],
+          { timeout: 15000, maxBuffer: 1024 * 1024 }
+        );
+        const parsed = JSON.parse(stdout) as { response?: string };
+        const result = parseJsonFence<{ ok?: boolean }>(parsed.response ?? "");
+        nextState.geminiConnected = Boolean(result?.ok);
+        nextState.geminiModel = process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
+      } catch {
+        nextState.geminiConnected = false;
+      }
+    }
+
+    try {
+      const { stdout } = await execFileAsync("codex", ["--version"], { timeout: 5000 });
+      nextState.codexInstalled = true;
+      nextState.codexVersion = stdout.trim() || "codex-cli";
+    } catch {
+      nextState.codexInstalled = false;
+    }
+
+    toolProbeCache = {
+      value: nextState,
+      checkedAt: Date.now()
+    };
+
+    return nextState;
+  };
+
+  const buildModelOptions = (
+    codexConnection: Awaited<ReturnType<typeof settingsStore.read>>["codexConnection"],
+    toolState: ToolProbeState
+  ): ConnectedModelOption[] => {
+    const codexModel = codexConnection?.model ?? "gpt-4o-mini";
+    const codexConnected = Boolean(codexConnection?.apiKey);
+
+    return [
+      {
+        key: `codex:${codexModel}`,
+        label: `Codex CLI · ${codexModel}`,
+        provider: "codex",
+        model: codexModel,
+        connected: codexConnected,
+        disabledReason: codexConnected ? undefined : "Codex API 키 미연결"
+      },
+      {
+        key: `gemini:${toolState.geminiModel ?? "gemini-2.5-flash"}`,
+        label: `Gemini CLI · ${toolState.geminiModel ?? "gemini-2.5-flash"}`,
+        provider: "gemini",
+        model: toolState.geminiModel ?? "gemini-2.5-flash",
+        connected: toolState.geminiInstalled && toolState.geminiConnected,
+        disabledReason: toolState.geminiInstalled
+          ? "Gemini OAuth 미확인"
+          : "Gemini CLI 미설치"
+      }
+    ];
+  };
+
+  const resolveActiveModelOption = (
+    modelOptions: ConnectedModelOption[],
+    requestedKey?: string
+  ): ConnectedModelOption | undefined => {
+    const requested = modelOptions.find((option) => option.key === requestedKey && option.connected);
+    if (requested) {
+      return requested;
+    }
+
+    return modelOptions.find((option) => option.connected);
+  };
 
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
 
   const generateTodayDraft = async (
-    topic: DraftTopic
+    topic: DraftTopic,
+    requestedModelKey?: string,
+    requestedSourceLimit?: number
   ): Promise<{ draft: TodayDraft; postId: string; briefingId: string }> => {
     const resolvedTopic = resolveTopic(topic);
     const appSettings = await settingsStore.read();
-    const openAiConfig = appSettings.codexConnection
-      ? {
-          apiKey: appSettings.codexConnection.apiKey,
-          model: appSettings.codexConnection.model
-        }
-      : undefined;
-    const crawledDraft = await crawlAndDraft(topic, { openAiConfig });
+    const toolState = await probeTools();
+    const modelOptions = buildModelOptions(appSettings.codexConnection, toolState);
+    const activeModel = resolveActiveModelOption(modelOptions, requestedModelKey ?? appSettings.briefingPreferences?.modelKey);
+    const sourceLimit = Math.min(
+      10,
+      Math.max(1, Math.trunc(requestedSourceLimit ?? appSettings.briefingPreferences?.sourceLimit ?? 6))
+    );
+
+    await settingsStore.updateBriefingPreferences({
+      modelKey: activeModel?.key,
+      sourceLimit
+    });
+
+    const openAiConfig =
+      activeModel?.provider === "codex" && appSettings.codexConnection
+        ? {
+            provider: "codex" as const,
+            apiKey: appSettings.codexConnection.apiKey,
+            model: activeModel.model
+          }
+        : activeModel?.provider === "gemini"
+          ? {
+              provider: "gemini" as const,
+              model: activeModel.model
+            }
+          : undefined;
+
+    const crawledDraft = await crawlAndDraft(topic, { openAiConfig, sourceLimit });
     const draft: TodayDraft = {
       ...crawledDraft,
       topic,
@@ -164,7 +330,11 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     return `${apiKey.slice(0, 6)}...${apiKey.slice(-4)}`;
   };
 
-  const buildCliTools = (codexConnected: boolean, codexModel?: string) => [
+  const buildCliTools = (
+    codexConnected: boolean,
+    codexModel: string | undefined,
+    toolState: ToolProbeState
+  ) => [
     {
       name: "Claude Code",
       version: "미설치",
@@ -174,17 +344,23 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     },
     {
       name: "Codex CLI",
-      version: "codex-cli 0.106.0",
-      installStatus: "설치됨",
+      version: toolState.codexVersion ?? "미설치",
+      installStatus: toolState.codexInstalled ? "설치됨" : "미설치",
       authStatus: codexConnected ? "인증됨" : "미연결",
       modelStatus: codexConnected ? codexModel ?? "모델 목록 없음" : "모델 목록 없음"
     },
     {
       name: "Gemini CLI",
-      version: "미설치",
-      installStatus: "미설치",
-      authStatus: "미설치",
-      modelStatus: "모델 목록 없음"
+      version: toolState.geminiVersion ?? "미설치",
+      installStatus: toolState.geminiInstalled ? "설치됨" : "미설치",
+      authStatus: toolState.geminiInstalled
+        ? toolState.geminiConnected
+          ? "연결됨"
+          : "미연결"
+        : "미설치",
+      modelStatus: toolState.geminiConnected
+        ? toolState.geminiModel ?? "모델 목록 없음"
+        : "모델 목록 없음"
     },
     {
       name: "OpenCode",
@@ -200,6 +376,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const appSettings = await settingsStore.read();
     const codexConnection = appSettings.codexConnection;
     const codexConnected = Boolean(codexConnection?.apiKey);
+    const toolState = await probeTools();
+    const modelOptions = buildModelOptions(codexConnection, toolState);
+    const activeModel = resolveActiveModelOption(modelOptions, appSettings.briefingPreferences?.modelKey);
 
     if (archivedBriefings.length > 0 && !latestBriefingId) {
       latestBriefingId = archivedBriefings[0].id;
@@ -273,7 +452,11 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         codexAccountLabel: codexConnection?.accountLabel,
         codexModel: codexConnection?.model,
         codexMaskedKey: codexConnection ? maskApiKey(codexConnection.apiKey) : undefined,
-        cliTools: buildCliTools(codexConnected, codexConnection?.model)
+        activeBriefingModelKey: activeModel?.key,
+        activeBriefingModelLabel: activeModel?.label,
+        briefingModelOptions: modelOptions,
+        sourceLimit: appSettings.briefingPreferences?.sourceLimit ?? 6,
+        cliTools: buildCliTools(codexConnected, codexConnection?.model, toolState)
       }
     };
   };
@@ -286,14 +469,21 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   });
 
   app.post("/today-draft", async (req, res) => {
-    const parsed = topicSchema.safeParse(req.body.topic);
-    if (!parsed.success) {
-      res.status(400).send("invalid topic");
+    const body = parseBody(
+      z.object({
+        topic: topicSchema,
+        modelKey: z.string().optional(),
+        sourceLimit: z.coerce.number().int().min(1).max(10).optional()
+      }),
+      req,
+      res
+    );
+    if (!body) {
       return;
     }
 
     try {
-      await generateTodayDraft(parsed.data);
+      await generateTodayDraft(body.topic, body.modelKey, body.sourceLimit);
       res.redirect(303, "/#today-draft-generator");
     } catch (error) {
       res.status(502).send((error as Error).message);
@@ -354,13 +544,42 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   });
 
   app.post("/settings/tools/refresh", async (_req, res) => {
+    await probeTools(true);
     res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/briefing-preferences", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        modelKey: z.string().optional(),
+        sourceLimit: z.coerce.number().int().min(1).max(10)
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    const appSettings = await settingsStore.read();
+    const toolState = await probeTools();
+    const modelOptions = buildModelOptions(appSettings.codexConnection, toolState);
+    const activeModel = resolveActiveModelOption(modelOptions, body.modelKey);
+
+    await settingsStore.updateBriefingPreferences({
+      modelKey: activeModel?.key,
+      sourceLimit: body.sourceLimit
+    });
+
+    res.redirect(303, "/#today-draft-generator");
   });
 
   app.post("/api/drafts/today", async (req, res) => {
     const body = parseBody(
       z.object({
-        topic: topicSchema
+        topic: topicSchema,
+        modelKey: z.string().optional(),
+        sourceLimit: z.coerce.number().int().min(1).max(10).optional()
       }),
       req,
       res
@@ -370,7 +589,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     }
 
     try {
-      const generated = await generateTodayDraft(body.topic);
+      const generated = await generateTodayDraft(body.topic, body.modelKey, body.sourceLimit);
       res.json({ ...generated.draft, postId: generated.postId, briefingId: generated.briefingId });
     } catch (error) {
       res.status(502).json({ code: "CRAWL_FAILED", message: (error as Error).message });

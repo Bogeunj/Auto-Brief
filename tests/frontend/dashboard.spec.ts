@@ -18,6 +18,15 @@ describe("frontend dashboard", () => {
     expect(html).toContain("action=\"/today-draft\"");
   });
 
+  it("renders briefing conditions selector for model and news count", () => {
+    const html = renderDashboard(createDefaultFrontendState());
+
+    expect(html).toContain("브리핑 도출 조건");
+    expect(html).toContain("id=\"briefing-model\"");
+    expect(html).toContain("id=\"briefing-source-limit\"");
+    expect(html).toContain("action=\"/settings/briefing-preferences\"");
+  });
+
   it("TC-UX2-FE-002 renders topic options with category optgroups", () => {
     const html = renderDashboard(createDefaultFrontendState());
 
