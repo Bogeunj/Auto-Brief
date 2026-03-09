@@ -32,6 +32,7 @@ export interface FrontendTopicGroup {
 
 export interface FrontendCliToolStatus {
   name: string;
+  provider: "claude" | "codex" | "gemini" | "opencode";
   version: string;
   installStatus: string;
   authStatus: string;
@@ -52,6 +53,7 @@ export interface FrontendSettingsState {
   codexAccountLabel?: string;
   codexModel?: string;
   codexMaskedKey?: string;
+  themeMode: "light" | "dark";
   activeBriefingModelKey?: string;
   activeBriefingModelLabel?: string;
   briefingModelOptions: FrontendModelOption[];
@@ -73,6 +75,7 @@ export interface FrontendState {
   selectedTopic: string;
   customTopicText?: string;
   complianceTargetPostTitle?: string;
+  channelLogs: string[];
   todayDraft?: TodayDraft;
   settings: FrontendSettingsState;
 }

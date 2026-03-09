@@ -1,4 +1,4 @@
-import type { FrontendCompliance, FrontendState } from "./types.js";
+import type { FrontendCompliance, FrontendState, FrontendCliToolStatus } from "./types.js";
 
 const styles = `
   :root {
@@ -13,6 +13,16 @@ const styles = `
     --bg-top: #eff4ff;
     --bg-bottom: #f6f8fb;
     --radius: 16px;
+  }
+
+  .ops-shell[data-theme="dark"] {
+    --ink: #e5edf7;
+    --muted: #9fb0c5;
+    --panel: #111827;
+    --line: #293548;
+    --accent: #60a5fa;
+    --bg-top: #0b1220;
+    --bg-bottom: #101826;
   }
 
   .ops-shell {
@@ -148,6 +158,32 @@ const styles = `
     border-radius: 12px;
     background: #fff;
     padding: 12px;
+  }
+
+  .topic-column.is-selected,
+  .settings-card.is-selected,
+  .select-card.is-selected,
+  .tool-status-item.is-selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(15, 96, 232, 0.15);
+    background: rgba(15, 96, 232, 0.06);
+  }
+
+  .select-card-grid,
+  .provider-grid {
+    display: grid;
+    gap: 10px;
+  }
+
+  .select-card,
+  .tool-status-item {
+    cursor: pointer;
+  }
+
+  .provider-layout {
+    display: grid;
+    gap: 12px;
+    grid-template-columns: 260px 1fr;
   }
 
   .topic-column h3,
@@ -429,6 +465,23 @@ const renderSourceLimitOptions = (state: FrontendState): string =>
     )
     .join("");
 
+const renderSourceLimitCards = (state: FrontendState): string =>
+  [5, 10, 15, 20]
+    .map(
+      (count) =>
+        `<button type="button" class="select-card ${
+          count === state.settings.sourceLimit ? "is-selected" : ""
+        }" data-source-limit-card="${count}">${count}개</button>`
+    )
+    .join("");
+
+const renderCliToolCard = (tool: FrontendCliToolStatus): string =>
+  `<button type="button" class="tool-status-item" data-cli-provider="${escapeHtml(tool.provider)}"><div class="tool-title">${escapeHtml(
+    tool.name
+  )}</div><p class="tool-meta">${escapeHtml(tool.version)} · ${escapeHtml(
+    tool.installStatus
+  )} · ${escapeHtml(tool.authStatus)}</p><p class="tool-meta">모델: ${escapeHtml(tool.modelStatus)}</p></button>`;
+
 const renderPipelineStatus = (state: FrontendState): string => `
   <ul class="status-list">
     <li><span class="status-key">draft</span> (${state.pipelineCounts.draft}) - 오늘의 게시물 생성 직후 등록되는 검수 대기 문서</li>
@@ -446,7 +499,6 @@ const renderSettingsPanel = (state: FrontendState): string => `
       <button type="button" class="settings-tab is-active" data-settings-tab="general">일반 설정</button>
       <button type="button" class="settings-tab" data-settings-tab="cli">CLI 도구</button>
       <button type="button" class="settings-tab" data-settings-tab="oauth">OAuth 인증</button>
-      <button type="button" class="settings-tab" data-settings-tab="api">API 연동</button>
       <button type="button" class="settings-tab" data-settings-tab="channel">채널 메시지</button>
     </div>
     <p class="ops-note">CLI 도구 상태를 확인하고 계정을 연결하면 브리핑 원문 AI 요약에 바로 반영됩니다.</p>
@@ -456,41 +508,34 @@ const renderSettingsPanel = (state: FrontendState): string => `
       <p class="ops-note">현재 브리핑에는 ${escapeHtml(
         state.settings.activeBriefingModelLabel ?? "연결된 모델 없음"
       )} 모델이 사용되며 기사 수는 ${escapeHtml(String(state.settings.sourceLimit))}개로 저장되어 있습니다.</p>
+      <form method="post" action="/settings/ui" class="form-grid" data-return-anchor="#settings-panel">
+        <label for="theme-mode">색 모드</label>
+        <select id="theme-mode" name="themeMode">
+          <option value="light" ${state.settings.themeMode === "light" ? "selected" : ""}>일반 모드</option>
+          <option value="dark" ${state.settings.themeMode === "dark" ? "selected" : ""}>다크모드</option>
+        </select>
+        <button type="submit">화면 설정 저장</button>
+      </form>
     </section>
 
     <section class="settings-section" data-settings-panel="cli" hidden>
-      <div class="settings-grid">
-      <section class="settings-card">
-        <h3>CLI 도구 상태</h3>
+      <div class="provider-layout">
+      <section class="settings-card provider-grid">
+        <h3>CLI 제공사</h3>
         <form method="post" action="/settings/tools/refresh" class="form-grid" data-return-anchor="#settings-panel">
           <button type="submit">🔄 새로고침</button>
         </form>
-        <ul class="tool-status-list">
-          ${state.settings.cliTools
-            .map(
-              (tool) =>
-                `<li class="tool-status-item"><div class="tool-title">${escapeHtml(
-                  tool.name
-                )}</div><p class="tool-meta">${escapeHtml(tool.version)} · ${escapeHtml(
-                  tool.installStatus
-                )} · ${escapeHtml(tool.authStatus)}</p><p class="tool-meta">모델: ${escapeHtml(
-                  tool.modelStatus
-                )}</p></li>`
-            )
-            .join("")}
-        </ul>
+        <div class="tool-status-list">${state.settings.cliTools.map(renderCliToolCard).join("")}</div>
       </section>
 
-      <section class="settings-card">
-        <h3>Codex CLI 계정 연결</h3>
-        <p class="ops-note">연결 후 원문 기반 제목/3줄요약/결론 생성에 사용됩니다.</p>
+      <section class="settings-card" data-cli-panel="codex">
+        <h3>Codex CLI 로그인 연결</h3>
+        <p class="ops-note">Codex는 API 키 대신 로컬 codex login 세션을 사용합니다. 터미널에서 로그인한 뒤 여기서 모델만 저장하면 됩니다.</p>
         <form method="post" action="/settings/codex/connect" class="form-grid" data-return-anchor="#settings-panel">
           <label for="codex-account-label">계정 라벨</label>
           <input id="codex-account-label" name="accountLabel" value="${escapeHtml(
             state.settings.codexAccountLabel ?? "codex-main"
           )}" />
-          <label for="codex-api-key">API Key</label>
-          <input id="codex-api-key" name="apiKey" type="password" placeholder="sk-..." required />
           <label for="codex-model">메인 모델</label>
           <input id="codex-model" name="model" value="${escapeHtml(
             state.settings.codexModel ?? "gpt-4o-mini"
@@ -503,7 +548,22 @@ const renderSettingsPanel = (state: FrontendState): string => `
         <p class="tool-meta">상태: ${state.settings.codexConnected ? "연결됨" : "미연결"}</p>
         <p class="tool-meta">계정: ${escapeHtml(state.settings.codexAccountLabel ?? "-")}</p>
         <p class="tool-meta">모델: ${escapeHtml(state.settings.codexModel ?? "모델 목록 없음")}</p>
-        <p class="tool-meta">키: ${escapeHtml(state.settings.codexMaskedKey ?? "저장된 키 없음")}</p>
+        <p class="tool-meta">로그인 방식: CLI 세션</p>
+      </section>
+
+      <section class="settings-card" data-cli-panel="gemini" hidden>
+        <h3>Gemini CLI 로그인 연결</h3>
+        <p class="ops-note">Gemini는 로컬 CLI OAuth 세션을 점검해서 연결 여부를 표시합니다. 브라우저/터미널에서 Gemini 로그인 후 새로고침하면 연결 상태가 반영됩니다.</p>
+      </section>
+
+      <section class="settings-card" data-cli-panel="claude" hidden>
+        <h3>Claude Code</h3>
+        <p class="ops-note">현재 이 프로젝트에서는 Claude Code를 브리핑 생성 모델로 연결하지 않습니다.</p>
+      </section>
+
+      <section class="settings-card" data-cli-panel="opencode" hidden>
+        <h3>OpenCode</h3>
+        <p class="ops-note">OpenCode는 작업 에이전트로 사용 중이며 브리핑 모델 선택 대상은 아닙니다.</p>
       </section>
       </div>
     </section>
@@ -513,14 +573,11 @@ const renderSettingsPanel = (state: FrontendState): string => `
       <p class="ops-note">Gemini CLI처럼 브라우저 로그인 기반 도구는 실제 CLI 점검 성공 시에만 연결됨으로 표시됩니다.</p>
     </section>
 
-    <section class="settings-section" data-settings-panel="api" hidden>
-      <h3>API 연동</h3>
-      <p class="ops-note">Codex 계열은 현재 이 프로젝트에서 API 키 기반 연결 방식을 사용합니다. 저장된 키가 있어야 브리핑 생성 모델로 활성화됩니다.</p>
-    </section>
-
     <section class="settings-section" data-settings-panel="channel" hidden>
       <h3>채널 메시지</h3>
-      <p class="ops-note">채널별 안내 문구와 운영 메시지는 추후 이 섹션에 연결할 수 있도록 탭 구조를 활성화했습니다.</p>
+      ${state.channelLogs.length > 0 ? `<ul class="simple-list">${state.channelLogs
+        .map((entry) => `<li>${escapeHtml(entry)}</li>`)
+        .join("")}</ul>` : `<p class="ops-note">아직 채널 로그가 없습니다.</p>`}
     </section>
   </article>
 `;
@@ -619,6 +676,35 @@ const scrollRestoreScript = `
         });
       }
 
+      document.querySelectorAll('[data-source-limit-card]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const value = button.getAttribute('data-source-limit-card');
+          if (presetSelect && sourceInput && value) {
+            presetSelect.value = value;
+            sourceInput.value = value;
+            document.querySelectorAll('[data-source-limit-card]').forEach((entry) => {
+              entry.classList.toggle('is-selected', entry === button);
+            });
+          }
+        });
+      });
+
+      const presetTopicColumn = document.querySelector('[data-topic-mode="preset"]');
+      const customTopicColumn = document.querySelector('[data-topic-mode="custom"]');
+      const customTopicInput = document.getElementById('today-custom-topic');
+      const updateTopicMode = (mode) => {
+        if (presetTopicColumn && customTopicColumn) {
+          presetTopicColumn.classList.toggle('is-selected', mode === 'preset');
+          customTopicColumn.classList.toggle('is-selected', mode === 'custom');
+        }
+        if (customTopicInput && mode === 'preset') {
+          customTopicInput.value = '';
+        }
+      };
+      presetTopicColumn?.addEventListener('click', () => updateTopicMode('preset'));
+      customTopicColumn?.addEventListener('click', () => updateTopicMode('custom'));
+      customTopicInput?.addEventListener('input', () => updateTopicMode(customTopicInput.value.trim() ? 'custom' : 'preset'));
+
       const tabs = Array.from(document.querySelectorAll('[data-settings-tab]'));
       const panels = Array.from(document.querySelectorAll('[data-settings-panel]'));
       const activateSettingsTab = (targetKey) => {
@@ -638,6 +724,26 @@ const scrollRestoreScript = `
           }
         });
       });
+
+      const cliButtons = Array.from(document.querySelectorAll('[data-cli-provider]'));
+      const cliPanels = Array.from(document.querySelectorAll('[data-cli-panel]'));
+      const activateCliProvider = (provider) => {
+        cliButtons.forEach((button, index) => {
+          const matches = button.getAttribute('data-cli-provider') === provider;
+          button.classList.toggle('is-selected', matches);
+          if (index === 0 && !provider) {
+            button.classList.add('is-selected');
+          }
+        });
+        cliPanels.forEach((panel, index) => {
+          const matches = panel.getAttribute('data-cli-panel') === provider;
+          panel.hidden = provider ? !matches : index !== 0;
+        });
+      };
+      activateCliProvider('codex');
+      cliButtons.forEach((button) => {
+        button.addEventListener('click', () => activateCliProvider(button.getAttribute('data-cli-provider')));
+      });
     })();
   </script>
 `;
@@ -651,6 +757,7 @@ export const createDefaultFrontendState = (): FrontendState => ({
     removed: 0
   },
   compliance: [],
+  channelLogs: [],
   recentPosts: [],
   topicGroups: [
     {
@@ -670,6 +777,7 @@ export const createDefaultFrontendState = (): FrontendState => ({
   selectedTopic: "world:middle-east",
   settings: {
     codexConnected: false,
+    themeMode: "light",
     activeBriefingModelKey: undefined,
     activeBriefingModelLabel: undefined,
     sourceLimit: 6,
@@ -694,6 +802,7 @@ export const createDefaultFrontendState = (): FrontendState => ({
     cliTools: [
       {
         name: "Claude Code",
+        provider: "claude",
         version: "미설치",
         installStatus: "미설치",
         authStatus: "미설치",
@@ -701,6 +810,7 @@ export const createDefaultFrontendState = (): FrontendState => ({
       },
       {
         name: "Codex CLI",
+        provider: "codex",
         version: "codex-cli 0.106.0",
         installStatus: "설치됨",
         authStatus: "미연결",
@@ -708,6 +818,7 @@ export const createDefaultFrontendState = (): FrontendState => ({
       },
       {
         name: "Gemini CLI",
+        provider: "gemini",
         version: "미설치",
         installStatus: "미설치",
         authStatus: "미설치",
@@ -715,6 +826,7 @@ export const createDefaultFrontendState = (): FrontendState => ({
       },
       {
         name: "OpenCode",
+        provider: "opencode",
         version: "1.2.15",
         installStatus: "설치됨",
         authStatus: "인증됨",
@@ -726,7 +838,7 @@ export const createDefaultFrontendState = (): FrontendState => ({
 
 export const renderDashboard = (state: FrontendState): string => `
   <style>${styles}</style>
-  <main class="ops-shell">
+  <main class="ops-shell" data-theme="${escapeHtml(state.settings.themeMode)}">
     <header class="ops-panel" style="grid-column:1/-1">
       <h1>오늘의 브리핑 스튜디오</h1>
       <p class="ops-note">주제를 선택하고 시작을 누르면, 오늘 기사 기준으로 출처별 브리핑을 생성합니다.</p>
@@ -742,6 +854,7 @@ export const renderDashboard = (state: FrontendState): string => `
             <label for="briefing-model">AI 모델</label>
             <select id="briefing-model" name="modelKey">${renderModelOptions(state)}</select>
             <label for="briefing-source-limit-preset">뉴스 개수</label>
+            <div class="select-card-grid">${renderSourceLimitCards(state)}</div>
             <div class="inline-row">
               <select id="briefing-source-limit-preset" name="sourceLimitPreset">
                 ${renderSourceLimitOptions(state)}
@@ -764,14 +877,14 @@ export const renderDashboard = (state: FrontendState): string => `
             String(state.settings.sourceLimit)
           )}" />
           <div class="two-col-grid">
-            <section class="topic-column">
+            <section class="topic-column ${state.customTopicText ? "" : "is-selected"}" data-topic-mode="preset">
               <h3>주제 선택</h3>
               <label for="today-topic">기본 주제</label>
               <select id="today-topic" name="topic">
                 ${renderTopicOptions(state)}
               </select>
             </section>
-            <section class="topic-column">
+            <section class="topic-column ${state.customTopicText ? "is-selected" : ""}" data-topic-mode="custom">
               <h3>직접 주제 입력</h3>
               <label for="today-custom-topic">내가 쓰는 주제</label>
               <input id="today-custom-topic" name="customTopic" placeholder="예: 반도체 공급망, 트럼프 관세, 엔비디아 실적" value="${escapeHtml(

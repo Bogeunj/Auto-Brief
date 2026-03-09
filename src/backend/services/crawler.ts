@@ -1,5 +1,8 @@
 import type { CrawledNewsItem, DraftTopic, TodayDraft } from "../../shared/types.js";
 import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { resolveTopic } from "./topicCatalog.js";
 
@@ -53,6 +56,15 @@ interface OpenAiResponse {
 interface GeminiCliResponse {
   response?: string;
 }
+
+const parseJsonFence = <T>(raw: string): T | undefined => {
+  const cleaned = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    return undefined;
+  }
+};
 
 const decodeXml = (value: string): string =>
   value
@@ -589,6 +601,66 @@ const requestOpenAiJson = async <T>(
   }
 };
 
+const requestCodexCliJson = async <T>(
+  systemPrompt: string,
+  userPayload: unknown,
+  model?: string
+): Promise<T | undefined> => {
+  if (process.env.NODE_ENV === "test") {
+    return undefined;
+  }
+
+  const prompt = [
+    systemPrompt,
+    "반드시 JSON만 반환하고 markdown 코드펜스를 쓰지 마라.",
+    JSON.stringify(userPayload)
+  ].join("\n\n");
+
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-briefing-"));
+  const schemaPath = join(tempDir, "schema.json");
+  const outputPath = join(tempDir, "result.txt");
+
+  try {
+    await writeFile(
+      schemaPath,
+      JSON.stringify({ type: "object", additionalProperties: true }),
+      "utf8"
+    );
+
+    await execFileAsync(
+      "codex",
+      [
+        "exec",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+        "--output-schema",
+        schemaPath,
+        "--output-last-message",
+        outputPath,
+        "-m",
+        model ?? process.env.CODEX_MODEL ?? "gpt-4o-mini",
+        prompt
+      ],
+      {
+        timeout: 30000,
+        maxBuffer: 1024 * 1024
+      }
+    );
+
+    const rawResponse = (await readFile(outputPath, "utf8")).trim();
+    if (!rawResponse) {
+      return undefined;
+    }
+
+    return parseJsonFence<T>(rawResponse);
+  } catch {
+    return undefined;
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+};
+
 const requestGeminiCliJson = async <T>(
   systemPrompt: string,
   userPayload: unknown,
@@ -640,7 +712,7 @@ const requestAiJson = async <T>(
   openAiConfig?: AiGenerationConfig
 ): Promise<T | undefined> => {
   if (openAiConfig?.provider === "codex") {
-    return requestOpenAiJson<T>(systemPrompt, userPayload, openAiConfig);
+    return requestCodexCliJson<T>(systemPrompt, userPayload, openAiConfig.model);
   }
 
   if (openAiConfig?.provider === "gemini") {

@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 
 export interface CodexConnection {
   accountLabel: string;
-  apiKey: string;
+  apiKey?: string;
   model: string;
   connectedAt: string;
   updatedAt: string;
@@ -14,9 +14,14 @@ export interface BriefingPreferences {
   sourceLimit: number;
 }
 
+export interface UiPreferences {
+  themeMode: "light" | "dark";
+}
+
 export interface AppSettings {
   codexConnection?: CodexConnection;
   briefingPreferences?: BriefingPreferences;
+  uiPreferences?: UiPreferences;
 }
 
 const normalize = (input: unknown): AppSettings => {
@@ -36,19 +41,21 @@ const normalize = (input: unknown): AppSettings => {
       modelKey?: unknown;
       sourceLimit?: unknown;
     };
+    uiPreferences?: {
+      themeMode?: unknown;
+    };
   };
 
   const codex = maybe.codexConnection;
   const normalizedCodex =
     codex &&
     typeof codex.accountLabel === "string" &&
-    typeof codex.apiKey === "string" &&
     typeof codex.model === "string" &&
     typeof codex.connectedAt === "string" &&
     typeof codex.updatedAt === "string"
       ? {
           accountLabel: codex.accountLabel,
-          apiKey: codex.apiKey,
+          apiKey: typeof codex.apiKey === "string" ? codex.apiKey : undefined,
           model: codex.model,
           connectedAt: codex.connectedAt,
           updatedAt: codex.updatedAt
@@ -56,6 +63,7 @@ const normalize = (input: unknown): AppSettings => {
       : undefined;
 
   const preferences = maybe.briefingPreferences;
+  const uiPreferences = maybe.uiPreferences;
   const sourceLimit =
     preferences && typeof preferences.sourceLimit === "number" && preferences.sourceLimit >= 1
       ? Math.min(20, Math.max(1, Math.trunc(preferences.sourceLimit)))
@@ -66,6 +74,9 @@ const normalize = (input: unknown): AppSettings => {
     briefingPreferences: {
       modelKey: typeof preferences?.modelKey === "string" ? preferences.modelKey : undefined,
       sourceLimit
+    },
+    uiPreferences: {
+      themeMode: uiPreferences?.themeMode === "dark" ? "dark" : "light"
     }
   };
 };
@@ -95,7 +106,6 @@ export const createAppSettingsStore = (filePath: string) => {
 
   const connectCodex = async (input: {
     accountLabel: string;
-    apiKey: string;
     model: string;
   }): Promise<AppSettings> => {
     const existing = await read();
@@ -103,10 +113,9 @@ export const createAppSettingsStore = (filePath: string) => {
 
     return save({
       ...existing,
-      codexConnection: {
-        accountLabel: input.accountLabel,
-        apiKey: input.apiKey,
-        model: input.model,
+        codexConnection: {
+          accountLabel: input.accountLabel,
+          model: input.model,
         connectedAt: existing.codexConnection?.connectedAt ?? nowIso,
         updatedAt: nowIso
       }
@@ -136,12 +145,23 @@ export const createAppSettingsStore = (filePath: string) => {
     });
   };
 
+  const updateUiPreferences = async (input: UiPreferences): Promise<AppSettings> => {
+    const existing = await read();
+    return save({
+      ...existing,
+      uiPreferences: {
+        themeMode: input.themeMode === "dark" ? "dark" : "light"
+      }
+    });
+  };
+
   return {
     filePath: resolvedPath,
     read,
     save,
     connectCodex,
     disconnectCodex,
-    updateBriefingPreferences
+    updateBriefingPreferences,
+    updateUiPreferences
   };
 };

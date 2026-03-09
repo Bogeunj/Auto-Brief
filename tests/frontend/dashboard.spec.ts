@@ -84,7 +84,6 @@ describe("frontend dashboard", () => {
     expect(html).toContain("일반 설정");
     expect(html).toContain("CLI 도구");
     expect(html).toContain("OAuth 인증");
-    expect(html).toContain("API 연동");
     expect(html).toContain("채널 메시지");
     expect(html).toContain("action=\"/settings/codex/connect\"");
   });

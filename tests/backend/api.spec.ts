@@ -593,7 +593,6 @@ describe("backend api", () => {
       .type("form")
       .send({
         accountLabel: "team-main",
-        apiKey: "sk-codex-test-123",
         model: "gpt-4o-mini"
       });
 
@@ -603,7 +602,6 @@ describe("backend api", () => {
     const root = await request(app).get("/");
     expect(root.status).toBe(200);
     expect(root.text).toContain("Codex CLI");
-    expect(root.text).toContain("연결됨");
     expect(root.text).toContain("gpt-4o-mini");
 
     await rm(tempArchiveDir, { recursive: true, force: true });
@@ -618,7 +616,6 @@ describe("backend api", () => {
       .type("form")
       .send({
         accountLabel: "team-main",
-        apiKey: "sk-codex-test-123",
         model: "gpt-4o-mini"
       });
 
@@ -629,7 +626,7 @@ describe("backend api", () => {
     const root = await request(app).get("/");
     expect(root.status).toBe(200);
     expect(root.text).toContain("Codex CLI");
-    expect(root.text).toContain("미연결");
+    expect(root.text).toContain("CLI 세션");
 
     await rm(tempArchiveDir, { recursive: true, force: true });
   });
@@ -683,7 +680,6 @@ describe("backend api", () => {
       .type("form")
       .send({
         accountLabel: "team-main",
-        apiKey: "sk-codex-test-123",
         model: "gpt-4o-mini"
       });
 
@@ -695,7 +691,6 @@ describe("backend api", () => {
     expect(createDraft.status).toBe(303);
     expect(capturedContext?.openAiConfig).toEqual({
       provider: "codex",
-      apiKey: "sk-codex-test-123",
       model: "gpt-4o-mini"
     });
     expect(capturedContext?.sourceLimit).toBe(6);

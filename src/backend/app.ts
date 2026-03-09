@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { z, type ZodTypeAny } from "zod";
 
 import { renderDashboard } from "../frontend/dashboard.js";
-import type { FrontendState } from "../frontend/types.js";
+import type { FrontendCliToolStatus, FrontendState } from "../frontend/types.js";
 import type { DraftTopic, PostStatus, TodayDraft } from "../shared/types.js";
 import { createBriefingArchive, type PersistedBriefing } from "./services/briefingArchive.js";
 import { buildDashboardSummary } from "./services/dashboard.js";
@@ -80,6 +80,7 @@ interface ToolProbeState {
   geminiModel?: string;
   codexInstalled: boolean;
   codexVersion?: string;
+  codexConnected: boolean;
 }
 
 const topicSchema = z.string().refine((value) => isValidTopic(value), {
@@ -119,6 +120,14 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   let latestBriefingId: string | undefined;
   let latestSelectedTopic: DraftTopic = DEFAULT_TOPIC;
   let toolProbeCache: { value: ToolProbeState; checkedAt: number } | undefined;
+  const channelLogs: string[] = [];
+
+  const pushChannelLog = (message: string): void => {
+    channelLogs.unshift(`[${new Date().toISOString()}] ${message}`);
+    if (channelLogs.length > 80) {
+      channelLogs.length = 80;
+    }
+  };
 
   const probeTools = async (forceRefresh = false): Promise<ToolProbeState> => {
     if (process.env.NODE_ENV === "test") {
@@ -126,7 +135,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         geminiInstalled: false,
         geminiConnected: false,
         codexInstalled: true,
-        codexVersion: "codex-cli 0.106.0"
+        codexVersion: "codex-cli 0.106.0",
+        codexConnected: true
       };
     }
 
@@ -137,7 +147,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const nextState: ToolProbeState = {
       geminiInstalled: false,
       geminiConnected: false,
-      codexInstalled: false
+      codexInstalled: false,
+      codexConnected: false
     };
 
     try {
@@ -179,6 +190,15 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       nextState.codexInstalled = false;
     }
 
+    if (nextState.codexInstalled) {
+      try {
+        const { stdout } = await execFileAsync("codex", ["login", "status"], { timeout: 5000 });
+        nextState.codexConnected = /logged in/i.test(stdout);
+      } catch {
+        nextState.codexConnected = false;
+      }
+    }
+
     toolProbeCache = {
       value: nextState,
       checkedAt: Date.now()
@@ -192,7 +212,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     toolState: ToolProbeState
   ): ConnectedModelOption[] => {
     const codexModel = codexConnection?.model ?? "gpt-4o-mini";
-    const codexConnected = Boolean(codexConnection?.apiKey);
+    const codexConnected = toolState.codexInstalled && toolState.codexConnected;
 
     return [
       {
@@ -201,7 +221,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         provider: "codex",
         model: codexModel,
         connected: codexConnected,
-        disabledReason: codexConnected ? undefined : "Codex API 키 미연결"
+        disabledReason: codexConnected ? undefined : "Codex CLI 로그인 필요"
       },
       {
         key: `gemini:${toolState.geminiModel ?? "gemini-2.5-flash"}`,
@@ -250,12 +270,14 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       modelKey: activeModel?.key,
       sourceLimit
     });
+    pushChannelLog(
+      `브리핑 생성 시작 - 주제: ${resolvedTopic.topic.label}, 모델: ${activeModel?.label ?? "없음"}, 기사 수: ${sourceLimit}`
+    );
 
     const openAiConfig =
-      activeModel?.provider === "codex" && appSettings.codexConnection
+      activeModel?.provider === "codex"
         ? {
             provider: "codex" as const,
-            apiKey: appSettings.codexConnection.apiKey,
             model: activeModel.model
           }
         : activeModel?.provider === "gemini"
@@ -304,6 +326,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     await archive.save(archivedBriefing);
     latestBriefingId = briefingId;
     latestSelectedTopic = topic;
+    pushChannelLog(`브리핑 생성 완료 - 제목: ${draft.title}`);
 
     return {
       draft,
@@ -326,7 +349,10 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     });
   };
 
-  const maskApiKey = (apiKey: string): string => {
+  const maskApiKey = (apiKey?: string): string => {
+    if (!apiKey) {
+      return "CLI 로그인 사용";
+    }
     if (apiKey.length <= 10) {
       return "********";
     }
@@ -337,9 +363,10 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     codexConnected: boolean,
     codexModel: string | undefined,
     toolState: ToolProbeState
-  ) => [
+  ): FrontendCliToolStatus[] => [
     {
       name: "Claude Code",
+      provider: "claude",
       version: "미설치",
       installStatus: "미설치",
       authStatus: "미설치",
@@ -347,13 +374,15 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     },
     {
       name: "Codex CLI",
+      provider: "codex",
       version: toolState.codexVersion ?? "미설치",
       installStatus: toolState.codexInstalled ? "설치됨" : "미설치",
-      authStatus: codexConnected ? "인증됨" : "미연결",
+      authStatus: codexConnected ? "연결됨" : "미연결",
       modelStatus: codexConnected ? codexModel ?? "모델 목록 없음" : "모델 목록 없음"
     },
     {
       name: "Gemini CLI",
+      provider: "gemini",
       version: toolState.geminiVersion ?? "미설치",
       installStatus: toolState.geminiInstalled ? "설치됨" : "미설치",
       authStatus: toolState.geminiInstalled
@@ -367,6 +396,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     },
     {
       name: "OpenCode",
+      provider: "opencode",
       version: "1.2.15",
       installStatus: "설치됨",
       authStatus: "인증됨",
@@ -378,8 +408,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const archivedBriefings = await archive.list();
     const appSettings = await settingsStore.read();
     const codexConnection = appSettings.codexConnection;
-    const codexConnected = Boolean(codexConnection?.apiKey);
     const toolState = await probeTools();
+    const codexConnected = toolState.codexInstalled && toolState.codexConnected;
     const modelOptions = buildModelOptions(codexConnection, toolState);
     const activeModel = resolveActiveModelOption(modelOptions, appSettings.briefingPreferences?.modelKey);
 
@@ -451,12 +481,14 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       selectedTopic: latestSelectedTopic,
       customTopicText: decodeCustomTopic(latestSelectedTopic),
       complianceTargetPostTitle,
+      channelLogs,
       todayDraft: latestTodayDraft,
       settings: {
         codexConnected,
         codexAccountLabel: codexConnection?.accountLabel,
         codexModel: codexConnection?.model,
         codexMaskedKey: codexConnection ? maskApiKey(codexConnection.apiKey) : undefined,
+        themeMode: appSettings.uiPreferences?.themeMode ?? "light",
         activeBriefingModelKey: activeModel?.key,
         activeBriefingModelLabel: activeModel?.label,
         briefingModelOptions: modelOptions,
@@ -541,7 +573,6 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const body = parseBody(
       z.object({
         accountLabel: z.string().trim().optional(),
-        apiKey: z.string().min(1),
         model: z.string().min(1)
       }),
       req,
@@ -553,7 +584,6 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     await settingsStore.connectCodex({
       accountLabel: body.accountLabel || "codex-main",
-      apiKey: body.apiKey,
       model: body.model
     });
 
@@ -561,7 +591,11 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   });
 
   app.post("/settings/codex/disconnect", async (_req, res) => {
+    try {
+      await execFileAsync("codex", ["logout"], { timeout: 10000 });
+    } catch {}
     await settingsStore.disconnectCodex();
+    await probeTools(true);
     res.redirect(303, "/#settings-panel");
   });
 
@@ -595,6 +629,23 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     });
 
     res.redirect(303, "/#today-draft-generator");
+  });
+
+  app.post("/settings/ui", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        themeMode: z.enum(["light", "dark"])
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    await settingsStore.updateUiPreferences({ themeMode: body.themeMode });
+    pushChannelLog(`일반 설정 변경 - 테마: ${body.themeMode === "dark" ? "다크모드" : "일반 모드"}`);
+    res.redirect(303, "/#settings-panel");
   });
 
   app.post("/api/drafts/today", async (req, res) => {
