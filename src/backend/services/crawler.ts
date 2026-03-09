@@ -1,14 +1,32 @@
 import type { CrawledNewsItem, DraftTopic, TodayDraft } from "../../shared/types.js";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { resolveTopic } from "./topicCatalog.js";
 
 type DraftEntry = TodayDraft["entries"][number];
 type EnrichedNewsItem = CrawledNewsItem & { articleText?: string };
 const execFileAsync = promisify(execFile);
+const CODEX_HOME_DIR = resolve(process.cwd(), "data", "codex-home");
+
+const ensureCodexHome = async (): Promise<string> => {
+  await mkdir(CODEX_HOME_DIR, { recursive: true });
+  const configPath = join(CODEX_HOME_DIR, "config.toml");
+  let current = "";
+  try {
+    current = await readFile(configPath, "utf8");
+  } catch {}
+
+  if (!current.includes('cli_auth_credentials_store = "file"')) {
+    const prefix = current.trimEnd();
+    const next = `${prefix}${prefix ? "\n" : ""}cli_auth_credentials_store = "file"\n`;
+    await writeFile(configPath, next, "utf8");
+  }
+
+  return CODEX_HOME_DIR;
+};
 
 export interface SummarizerInput {
   topic: DraftTopic;
@@ -621,6 +639,7 @@ const requestCodexCliJson = async <T>(
   const outputPath = join(tempDir, "result.txt");
 
   try {
+    const codexHome = await ensureCodexHome();
     await writeFile(
       schemaPath,
       JSON.stringify({ type: "object", additionalProperties: true }),
@@ -639,12 +658,16 @@ const requestCodexCliJson = async <T>(
         "--output-last-message",
         outputPath,
         "-m",
-        model ?? process.env.CODEX_MODEL ?? "gpt-4o-mini",
+        model ?? process.env.CODEX_MODEL ?? "gpt-5.4",
         prompt
       ],
       {
         timeout: 30000,
-        maxBuffer: 1024 * 1024
+        maxBuffer: 1024 * 1024,
+        env: {
+          ...process.env,
+          CODEX_HOME: codexHome
+        }
       }
     );
 
@@ -789,19 +812,7 @@ const summarizeWithAi = async (
 const defaultSummarizer = async (
   input: SummarizerInput,
   openAiConfig?: AiGenerationConfig
-): Promise<SummarizerOutput> => {
-  const ai = await summarizeWithAi(input, openAiConfig);
-  if (ai) {
-    return ai;
-  }
-
-  const fallback = toSummaryEntry(input.item);
-  return {
-    sourceTitle: fallback.sourceTitle,
-    bullets: fallback.bullets,
-    conclusion: fallback.conclusion
-  };
-};
+): Promise<SummarizerOutput | undefined> => summarizeWithAi(input, openAiConfig);
 
 const generateAiDraftTitle = async (
   input: DraftTitleInput,
@@ -853,22 +864,37 @@ const generateAiDraftTitle = async (
 const resolveEntry = async (
   topic: DraftTopic,
   item: EnrichedNewsItem,
-  summarizer: (input: SummarizerInput) => Promise<SummarizerOutput>
-): Promise<DraftEntry> => {
-  const fallback = toSummaryEntry(item);
-
+  summarizer: (input: SummarizerInput) => Promise<SummarizerOutput | undefined>
+): Promise<DraftEntry | undefined> => {
   try {
     const generated = await summarizer({ topic, item });
+    if (!generated) {
+      return undefined;
+    }
+
+    const sourceTitle = sanitizePrefix(generated.sourceTitle);
+    const normalizedBullets = generated.bullets.map((bullet) => ensureSentenceEnding(String(bullet)));
+    const conclusion = ensureSentenceEnding(generated.conclusion);
+
+    if (
+      !sourceTitle ||
+      normalizedBullets.length < 3 ||
+      normalizedBullets.some((bullet) => bullet.length < 12) ||
+      !conclusion
+    ) {
+      return undefined;
+    }
+
     return {
-      sourceTitle: sanitizePrefix(generated.sourceTitle) || fallback.sourceTitle,
+      sourceTitle,
       sourceUrl: item.url,
       sourceName: item.source,
       publishedAt: item.publishedAt,
-      bullets: asBulletTuple(generated.bullets, fallback.bullets),
-      conclusion: sanitizePrefix(generated.conclusion) || fallback.conclusion
+      bullets: [normalizedBullets[0], normalizedBullets[1], normalizedBullets[2]],
+      conclusion
     };
   } catch {
-    return fallback;
+    return undefined;
   }
 };
 
@@ -1017,8 +1043,18 @@ export const crawlAndDraftTodayPost = async (
     })
   );
 
-  const entries = await Promise.all(enrichedItems.map((item) => resolveEntry(topic, item, summarizer)));
-  const title = await resolveDraftTitle(topic, nowIso, enrichedItems, draftTitleGenerator);
+  const resolvedEntries = await Promise.all(
+    enrichedItems.map(async (item) => ({
+      item,
+      entry: await resolveEntry(topic, item, summarizer)
+    }))
+  );
+  const successfulEntries = resolvedEntries.filter(
+    (resolved): resolved is { item: EnrichedNewsItem; entry: DraftEntry } => resolved.entry !== undefined
+  );
+  const summarizedItems = successfulEntries.map((resolved) => resolved.item);
+  const entries = successfulEntries.map((resolved) => resolved.entry);
+  const title = await resolveDraftTitle(topic, nowIso, summarizedItems, draftTitleGenerator);
 
-  return composeTodayDraft(topic, enrichedItems, entries, nowIso, title);
+  return composeTodayDraft(topic, summarizedItems, entries, nowIso, title);
 };

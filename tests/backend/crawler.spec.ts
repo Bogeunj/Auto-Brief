@@ -114,9 +114,13 @@ describe("crawler service", () => {
           articleText?: string;
         };
       }) => ({
-        sourceTitle: `[AI] ${input.item.title}`,
-        bullets: ["요약 첫 줄", "요약 둘째 줄", "요약 셋째 줄"] as [string, string, string],
-        conclusion: "원문 기반 결론"
+        sourceTitle: `AI 요약 ${input.item.title}`,
+        bullets: [
+          "원문 기반으로 다시 쓴 첫 번째 요약 문장입니다.",
+          "핵심 배경과 당일 변수를 정리한 두 번째 문장입니다.",
+          "후속 확인 포인트를 담은 세 번째 문장입니다."
+        ] as [string, string, string],
+        conclusion: "원문 기반 결론을 한 문장으로 정리했습니다."
       })
     );
 
@@ -148,9 +152,13 @@ describe("crawler service", () => {
     expect(articleFetcher).toHaveBeenCalledTimes(2);
     expect(summarizer).toHaveBeenCalledTimes(2);
     expect(summarizer.mock.calls[0]?.[0].item.articleText).toContain("원문 본문");
-    expect(draft.entries[0].sourceTitle).toContain("[AI]");
-    expect(draft.entries[0].bullets).toEqual(["요약 첫 줄", "요약 둘째 줄", "요약 셋째 줄"]);
-    expect(draft.entries[0].conclusion).toBe("원문 기반 결론");
+    expect(draft.entries[0].sourceTitle).toContain("AI 요약");
+    expect(draft.entries[0].bullets).toEqual([
+      "원문 기반으로 다시 쓴 첫 번째 요약 문장입니다.",
+      "핵심 배경과 당일 변수를 정리한 두 번째 문장입니다.",
+      "후속 확인 포인트를 담은 세 번째 문장입니다."
+    ]);
+    expect(draft.entries[0].conclusion).toBe("원문 기반 결론을 한 문장으로 정리했습니다.");
   });
 
   it("TC-UX3-CRAWL-002 does not persist '핵심 이슈:' prefix in bullets", () => {
@@ -165,7 +173,7 @@ describe("crawler service", () => {
     ).toBe(true);
   });
 
-  it("TC-UX3-CRAWL-003 falls back to default summary when summarizer fails", async () => {
+  it("TC-UX3-CRAWL-003 skips entries when summarizer fails", async () => {
     const articleFetcher = vi.fn(async (url: string): Promise<string> => `원문 본문: ${url}`);
     const summarizer = vi.fn(async () => {
       throw new Error("LLM timeout");
@@ -187,8 +195,8 @@ describe("crawler service", () => {
     );
 
     expect(summarizer).toHaveBeenCalled();
-    expect(draft.entries[0]?.bullets[0].length).toBeGreaterThan(0);
-    expect(draft.entries[0]?.conclusion.length).toBeGreaterThan(0);
+    expect(draft.entries).toHaveLength(0);
+    expect(draft.body).toContain("요약 가능한 기사 없음");
   });
 
   it("TC-UX3-CRAWL-004 uses AI title generator output for draft title", async () => {

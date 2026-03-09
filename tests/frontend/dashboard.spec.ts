@@ -85,7 +85,8 @@ describe("frontend dashboard", () => {
     expect(html).toContain("CLI 도구");
     expect(html).toContain("OAuth 인증");
     expect(html).toContain("채널 메시지");
-    expect(html).toContain("action=\"/settings/codex/connect\"");
+    expect(html).toContain("action=\"/settings/codex/login/start\"");
+    expect(html).toContain("ChatGPT 로그인 시작");
     expect(html).toContain("action=\"/settings/gemini/connect\"");
   });
 

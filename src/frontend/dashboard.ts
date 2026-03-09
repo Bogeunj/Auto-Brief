@@ -538,23 +538,31 @@ const renderSettingsPanel = (state: FrontendState): string => `
 
       <section class="settings-card" data-cli-panel="codex">
         <h3>Codex CLI 로그인 연결</h3>
-        <p class="ops-note">Codex는 로컬 codex login 세션을 사용합니다. 로그인된 상태에서 지원 모델을 선택하고 연결 저장을 누르면 브리핑 모델로 반영됩니다.</p>
-        <form method="post" action="/settings/codex/connect" class="form-grid" data-return-anchor="#settings-panel">
-          <label for="codex-account-label">계정 라벨</label>
-          <input id="codex-account-label" name="accountLabel" value="${escapeHtml(
-            state.settings.codexAccountLabel ?? "codex-main"
-          )}" />
-          <label for="codex-model">지원 모델</label>
-          <select id="codex-model" name="model">${renderProviderModelOptions(state, "codex")}</select>
-          <button type="submit">연결 저장</button>
+        <p class="ops-note">Codex는 로그인 완료 시 자동으로 연결됩니다. 원하는 로그인 방식만 시작하면 됩니다.</p>
+        <form method="post" action="/settings/codex/login/start" class="form-grid" data-return-anchor="#settings-panel">
+          <div class="inline-row">
+            <button type="submit" name="mode" value="browser">ChatGPT 로그인 시작</button>
+            <button type="submit" name="mode" value="device">디바이스 코드 로그인</button>
+          </div>
         </form>
+        ${state.settings.codexLoginActive ? `<form method="post" action="/settings/codex/login/cancel" class="form-grid" data-return-anchor="#settings-panel"><button type="submit">로그인 대기 취소</button></form>` : ""}
+        ${state.settings.codexLoginActive ? `<p class="tool-meta">현재 로그인 대기 중입니다. 브라우저 인증을 마치면 Codex CLI가 세션을 저장합니다.</p>` : ""}
+        ${state.settings.codexLoginUrl ? `<p class="tool-meta">로그인 링크: <a class="briefing-link" href="${escapeHtml(
+          state.settings.codexLoginUrl
+        )}" target="_blank" rel="noreferrer">${escapeHtml(state.settings.codexLoginUrl)}</a></p>` : ""}
+        ${state.settings.codexDeviceCode ? `<p class="tool-meta">일회용 코드: ${escapeHtml(
+          state.settings.codexDeviceCode
+        )}</p>` : ""}
+        ${state.settings.codexLoginMessage ? `<p class="tool-meta">안내: ${escapeHtml(
+          state.settings.codexLoginMessage
+        )}</p>` : ""}
         <form method="post" action="/settings/codex/disconnect" class="form-grid" data-return-anchor="#settings-panel">
           <button type="submit">연결 해제</button>
         </form>
         <p class="tool-meta">상태: ${state.settings.codexConnected ? "연결됨" : "미연결"}</p>
         <p class="tool-meta">계정: ${escapeHtml(state.settings.codexAccountLabel ?? "-")}</p>
-        <p class="tool-meta">모델: ${escapeHtml(state.settings.codexModel ?? "모델 목록 없음")}</p>
-        <p class="tool-meta">추가 설정: 터미널에서 codex login, 필요 시 codex logout</p>
+        <p class="tool-meta">모델: ${escapeHtml(state.settings.codexModel ?? state.settings.activeBriefingModelLabel ?? "모델 목록 없음")}</p>
+        <p class="tool-meta">추가 설정: 로그인 성공 시 현재 선택 모델로 자동 연결되며, 해제 시 codex logout도 함께 수행</p>
       </section>
 
       <section class="settings-card" data-cli-panel="gemini" hidden>
@@ -758,6 +766,14 @@ const scrollRestoreScript = `
       cliButtons.forEach((button) => {
         button.addEventListener('click', () => activateCliProvider(button.getAttribute('data-cli-provider')));
       });
+
+      const shell = document.querySelector('.ops-shell');
+      const codexLoginRefresh = shell?.getAttribute('data-codex-login-refresh') === 'true';
+      if (codexLoginRefresh) {
+        window.setTimeout(() => {
+          window.location.reload();
+        }, 4000);
+      }
     })();
   </script>
 `;
@@ -791,7 +807,12 @@ export const createDefaultFrontendState = (): FrontendState => ({
   selectedTopic: "world:middle-east",
   settings: {
     codexConnected: false,
-    codexModel: "gpt-5-mini",
+    codexModel: "gpt-5.4",
+    codexLoginUrl: undefined,
+    codexDeviceCode: undefined,
+    codexLoginMode: undefined,
+    codexLoginMessage: undefined,
+    codexLoginActive: false,
     geminiConnected: false,
     geminiModel: "gemini-2.5-flash",
     themeMode: "light",
@@ -800,10 +821,10 @@ export const createDefaultFrontendState = (): FrontendState => ({
     sourceLimit: 6,
     briefingModelOptions: [
       {
-        key: "codex:gpt-4o-mini",
-        label: "Codex CLI · gpt-4o-mini",
+        key: "codex:gpt-5.4",
+        label: "Codex CLI · gpt-5.4",
         provider: "codex",
-        model: "gpt-4o-mini",
+        model: "gpt-5.4",
         connected: false,
         disabledReason: "Codex CLI 로그인 필요"
       },
@@ -855,7 +876,9 @@ export const createDefaultFrontendState = (): FrontendState => ({
 
 export const renderDashboard = (state: FrontendState): string => `
   <style>${styles}</style>
-  <main class="ops-shell" data-theme="${escapeHtml(state.settings.themeMode)}">
+  <main class="ops-shell" data-theme="${escapeHtml(state.settings.themeMode)}" data-codex-login-active="${escapeHtml(String(Boolean(state.settings.codexLoginActive)))}" data-codex-login-refresh="${escapeHtml(
+    String(Boolean(state.settings.codexLoginActive) || (!state.settings.codexConnected && /Successfully logged in/i.test(state.settings.codexLoginMessage ?? "")))
+  )}">
     <header class="ops-panel" style="grid-column:1/-1">
       <h1>오늘의 브리핑 스튜디오</h1>
       <p class="ops-note">주제를 선택하고 시작을 누르면, 오늘 기사 기준으로 출처별 브리핑을 생성합니다.</p>

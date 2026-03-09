@@ -1,6 +1,7 @@
 import express, { type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { z, type ZodTypeAny } from "zod";
@@ -83,7 +84,32 @@ interface ToolProbeState {
   codexConnected: boolean;
 }
 
-const CODEX_CANDIDATE_MODELS = ["gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4o", "gpt-4o-mini"];
+interface CodexLoginState {
+  mode: "browser" | "device";
+  url?: string;
+  code?: string;
+  message?: string;
+  capturedAt: string;
+  active?: boolean;
+}
+
+interface PendingCodexConfig {
+  model: string;
+}
+
+const CODEX_CANDIDATE_MODELS = [
+  "gpt-5.4",
+  "gpt-5.3-codex",
+  "gpt-5.3-codex-spark",
+  "gpt-5.2-codex",
+  "gpt-5.2",
+  "gpt-5.1-codex-max",
+  "gpt-5.1",
+  "gpt-5.1-codex",
+  "gpt-5-codex",
+  "gpt-5-codex-mini",
+  "gpt-5"
+];
 const GEMINI_CANDIDATE_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
 
 const uniqueStrings = (values: Array<string | undefined>): string[] =>
@@ -100,6 +126,25 @@ const parseJsonFence = <T>(raw: string): T | undefined => {
   } catch {
     return undefined;
   }
+};
+
+const CODEX_HOME_DIR = resolve(process.cwd(), "data", "codex-home");
+
+const ensureCodexHome = async (): Promise<string> => {
+  await mkdir(CODEX_HOME_DIR, { recursive: true });
+  const configPath = resolve(CODEX_HOME_DIR, "config.toml");
+  let current = "";
+  try {
+    current = await readFile(configPath, "utf8");
+  } catch {}
+
+  if (!current.includes('cli_auth_credentials_store = "file"')) {
+    const prefix = current.trimEnd();
+    const next = `${prefix}${prefix ? "\n" : ""}cli_auth_credentials_store = "file"\n`;
+    await writeFile(configPath, next, "utf8");
+  }
+
+  return CODEX_HOME_DIR;
 };
 
 export const buildApp = (options: BuildAppOptions = {}) => {
@@ -126,6 +171,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   let latestBriefingId: string | undefined;
   let latestSelectedTopic: DraftTopic = DEFAULT_TOPIC;
   let toolProbeCache: { value: ToolProbeState; checkedAt: number } | undefined;
+  let latestCodexLoginState: CodexLoginState | undefined;
+  let activeCodexLoginProcess: ChildProcess | undefined;
+  let pendingCodexConfig: PendingCodexConfig | undefined;
   const channelLogs: string[] = [];
 
   const pushChannelLog = (message: string): void => {
@@ -133,6 +181,133 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     if (channelLogs.length > 80) {
       channelLogs.length = 80;
     }
+  };
+
+  const parseCodexLoginState = (output: string, mode: "browser" | "device"): CodexLoginState => {
+    const urlMatch = output.match(/https:\/\/[^\s]+/);
+    const deviceCodeMatch =
+      mode === "device"
+        ? output.match(/Enter this one-time code[^\n]*\n\s*([A-Z0-9-]{6,})/i)
+        : undefined;
+
+    return {
+      mode,
+      url: urlMatch?.[0],
+      code: deviceCodeMatch?.[1],
+      message: output.replace(/\u001b\[[0-9;]*m/g, "").trim(),
+      capturedAt: new Date().toISOString()
+    };
+  };
+
+  const stopActiveCodexLogin = (): void => {
+    if (!activeCodexLoginProcess || activeCodexLoginProcess.killed) {
+      activeCodexLoginProcess = undefined;
+      return;
+    }
+
+    try {
+      activeCodexLoginProcess.kill("SIGTERM");
+    } catch {}
+    activeCodexLoginProcess = undefined;
+  };
+
+  const startCodexLogin = async (mode: "browser" | "device"): Promise<CodexLoginState> => {
+    stopActiveCodexLogin();
+    const codexHome = await ensureCodexHome();
+
+    const args = ["login"];
+    if (mode === "device") {
+      args.push("--device-auth");
+    }
+
+    const child = spawn("codex", args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        CODEX_HOME: codexHome
+      }
+    });
+    activeCodexLoginProcess = child;
+
+    let combinedOutput = "";
+
+    const updateState = (): CodexLoginState => {
+      const parsed = parseCodexLoginState(combinedOutput, mode);
+      latestCodexLoginState = {
+        ...parsed,
+        active: child.exitCode === null
+      };
+      return latestCodexLoginState;
+    };
+
+    return await new Promise<CodexLoginState>((resolve) => {
+      let settled = false;
+
+      const settle = (state: CodexLoginState): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        resolve(state);
+      };
+
+      const maybeSettle = (): void => {
+        const state = updateState();
+        if ((mode === "browser" && state.url) || (mode === "device" && state.url && state.code)) {
+          settle(state);
+        }
+      };
+
+      const handleChunk = (chunk: string | Buffer): void => {
+        combinedOutput += String(chunk);
+        maybeSettle();
+      };
+
+      child.stdout.on("data", handleChunk);
+      child.stderr.on("data", handleChunk);
+
+      child.on("error", () => {
+        const state = updateState();
+        settle({
+          ...state,
+          active: false,
+          message:
+            state.message ||
+            "Codex 로그인 안내를 가져오지 못했습니다. 터미널에서 codex login 또는 codex login --device-auth 를 실행해 주세요."
+        });
+      });
+
+      child.on("exit", async () => {
+        const finalState = {
+          ...updateState(),
+          active: false
+        };
+        activeCodexLoginProcess = undefined;
+        const refreshedTools = await probeTools(true);
+        latestCodexLoginState = {
+          ...finalState,
+          active: false,
+          message: finalState.message || (refreshedTools.codexConnected ? "Successfully logged in" : finalState.message)
+        };
+        if (refreshedTools.codexConnected) {
+          const currentSettings = await settingsStore.read();
+          const nextConfig = pendingCodexConfig ?? {
+            model: currentSettings.codexConnection?.model ?? CODEX_CANDIDATE_MODELS[0]
+          };
+          await settingsStore.connectCodex({
+            accountLabel: currentSettings.codexConnection?.accountLabel ?? "codex-main",
+            model: nextConfig.model
+          });
+          pushChannelLog("Codex CLI 로그인 완료가 감지되었습니다.");
+        }
+        pendingCodexConfig = undefined;
+        settle(latestCodexLoginState);
+      });
+
+      setTimeout(() => {
+        settle(updateState());
+      }, 2500);
+    });
   };
 
   const probeTools = async (forceRefresh = false): Promise<ToolProbeState> => {
@@ -198,8 +373,15 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     if (nextState.codexInstalled) {
       try {
-        const { stdout } = await execFileAsync("codex", ["login", "status"], { timeout: 5000 });
-        nextState.codexConnected = /logged in/i.test(stdout);
+        const codexHome = await ensureCodexHome();
+        const { stdout, stderr } = await execFileAsync("codex", ["login", "status"], {
+          timeout: 5000,
+          env: {
+            ...process.env,
+            CODEX_HOME: codexHome
+          }
+        });
+        nextState.codexConnected = /logged in/i.test(`${stdout}\n${stderr}`);
       } catch {
         nextState.codexConnected = false;
       }
@@ -418,7 +600,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const archivedBriefings = await archive.list();
     const appSettings = await settingsStore.read();
     const codexConnection = appSettings.codexConnection;
-    const toolState = await probeTools();
+    const shouldForceProbe = Boolean(latestCodexLoginState?.active) || /Successfully logged in/i.test(latestCodexLoginState?.message ?? "");
+    const toolState = await probeTools(shouldForceProbe);
     const codexConnected = toolState.codexInstalled && toolState.codexConnected;
     const modelOptions = buildModelOptions(appSettings, toolState);
     const activeModel = resolveActiveModelOption(modelOptions, appSettings.briefingPreferences?.modelKey);
@@ -498,6 +681,11 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         codexAccountLabel: codexConnection?.accountLabel,
         codexModel: codexConnection?.model ?? CODEX_CANDIDATE_MODELS[0],
         codexMaskedKey: codexConnection ? maskApiKey(codexConnection.apiKey) : undefined,
+        codexLoginUrl: latestCodexLoginState?.url,
+        codexDeviceCode: latestCodexLoginState?.code,
+        codexLoginMode: latestCodexLoginState?.mode,
+        codexLoginMessage: latestCodexLoginState?.message,
+        codexLoginActive: latestCodexLoginState?.active,
         geminiConnected: toolState.geminiInstalled && toolState.geminiConnected,
         geminiModel: appSettings.geminiConnection?.model ?? toolState.geminiModel ?? GEMINI_CANDIDATE_MODELS[0],
         themeMode: appSettings.uiPreferences?.themeMode ?? "light",
@@ -610,9 +798,72 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     res.redirect(303, "/#settings-panel");
   });
 
+  app.post("/settings/codex/login/start", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        mode: z.enum(["browser", "device"]).default("device"),
+        model: z.string().optional()
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    pendingCodexConfig = {
+      model: body.model?.trim() || (await settingsStore.read()).codexConnection?.model || CODEX_CANDIDATE_MODELS[0]
+    };
+    const selectedCodexModel = pendingCodexConfig.model;
+
+    const currentToolState = await probeTools(true);
+    if (currentToolState.codexInstalled && currentToolState.codexConnected) {
+      await settingsStore.connectCodex({
+        accountLabel: "codex-main",
+        model: selectedCodexModel
+      });
+      pendingCodexConfig = undefined;
+      pushChannelLog(`Codex CLI가 이미 로그인되어 있어 바로 연결했습니다. 모델: ${selectedCodexModel}`);
+      res.redirect(303, "/#settings-panel");
+      return;
+    }
+
+    latestCodexLoginState = await startCodexLogin(body.mode);
+    pushChannelLog(
+      body.mode === "device"
+        ? "Codex CLI 디바이스 코드 로그인을 시작했습니다. 설정 패널의 코드와 링크를 확인하세요."
+        : "Codex CLI 브라우저 로그인을 시작했습니다. 설정 패널의 로그인 링크를 확인하세요."
+    );
+    await probeTools(true);
+    res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/codex/login/cancel", async (_req, res) => {
+    stopActiveCodexLogin();
+    pendingCodexConfig = undefined;
+    if (latestCodexLoginState) {
+      latestCodexLoginState = {
+        ...latestCodexLoginState,
+        active: false,
+        message: "Codex 로그인 대기를 취소했습니다."
+      };
+    }
+    pushChannelLog("Codex CLI 로그인 대기를 취소했습니다.");
+    res.redirect(303, "/#settings-panel");
+  });
+
   app.post("/settings/codex/disconnect", async (_req, res) => {
+    stopActiveCodexLogin();
+    pendingCodexConfig = undefined;
     try {
-      await execFileAsync("codex", ["logout"], { timeout: 10000 });
+      const codexHome = await ensureCodexHome();
+      await execFileAsync("codex", ["logout"], {
+        timeout: 10000,
+        env: {
+          ...process.env,
+          CODEX_HOME: codexHome
+        }
+      });
     } catch {}
     await settingsStore.disconnectCodex();
     await probeTools(true);

@@ -53,6 +53,11 @@ export interface FrontendSettingsState {
   codexAccountLabel?: string;
   codexModel?: string;
   codexMaskedKey?: string;
+  codexLoginUrl?: string;
+  codexDeviceCode?: string;
+  codexLoginMode?: "browser" | "device";
+  codexLoginMessage?: string;
+  codexLoginActive?: boolean;
   geminiConnected: boolean;
   geminiModel?: string;
   themeMode: "light" | "dark";
