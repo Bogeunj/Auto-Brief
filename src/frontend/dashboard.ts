@@ -162,20 +162,17 @@ const styles = `
 
   .topic-column.is-selected,
   .settings-card.is-selected,
-  .select-card.is-selected,
   .tool-status-item.is-selected {
     border-color: var(--accent);
     box-shadow: 0 0 0 2px rgba(15, 96, 232, 0.15);
     background: rgba(15, 96, 232, 0.06);
   }
 
-  .select-card-grid,
   .provider-grid {
     display: grid;
     gap: 10px;
   }
 
-  .select-card,
   .tool-status-item {
     cursor: pointer;
   }
@@ -465,16 +462,6 @@ const renderSourceLimitOptions = (state: FrontendState): string =>
     )
     .join("");
 
-const renderSourceLimitCards = (state: FrontendState): string =>
-  [5, 10, 15, 20]
-    .map(
-      (count) =>
-        `<button type="button" class="select-card ${
-          count === state.settings.sourceLimit ? "is-selected" : ""
-        }" data-source-limit-card="${count}">${count}개</button>`
-    )
-    .join("");
-
 const renderCliToolCard = (tool: FrontendCliToolStatus): string =>
   `<button type="button" class="tool-status-item" data-cli-provider="${escapeHtml(tool.provider)}"><div class="tool-title">${escapeHtml(
     tool.name
@@ -491,6 +478,8 @@ const renderPipelineStatus = (state: FrontendState): string => `
     <li><span class="status-key">removed</span> (${state.pipelineCounts.removed}) - 테이크다운 removed 상태가 확정되어 제외된 문서</li>
   </ul>
 `;
+
+const usesPresetSourceLimit = (value: number): boolean => [5, 10, 15, 20].includes(value);
 
 const renderSettingsPanel = (state: FrontendState): string => `
   <article class="ops-panel" id="settings-panel">
@@ -676,18 +665,18 @@ const scrollRestoreScript = `
         });
       }
 
-      document.querySelectorAll('[data-source-limit-card]').forEach((button) => {
-        button.addEventListener('click', () => {
-          const value = button.getAttribute('data-source-limit-card');
-          if (presetSelect && sourceInput && value) {
-            presetSelect.value = value;
-            sourceInput.value = value;
-            document.querySelectorAll('[data-source-limit-card]').forEach((entry) => {
-              entry.classList.toggle('is-selected', entry === button);
-            });
-          }
-        });
-      });
+      const presetSourceColumn = document.querySelector('[data-source-limit-mode="preset"]');
+      const customSourceColumn = document.querySelector('[data-source-limit-mode="custom"]');
+      const updateSourceMode = (mode) => {
+        if (presetSourceColumn && customSourceColumn) {
+          presetSourceColumn.classList.toggle('is-selected', mode === 'preset');
+          customSourceColumn.classList.toggle('is-selected', mode === 'custom');
+        }
+      };
+      presetSourceColumn?.addEventListener('click', () => updateSourceMode('preset'));
+      customSourceColumn?.addEventListener('click', () => updateSourceMode('custom'));
+      presetSelect?.addEventListener('focus', () => updateSourceMode('preset'));
+      sourceInput?.addEventListener('focus', () => updateSourceMode('custom'));
 
       const presetTopicColumn = document.querySelector('[data-topic-mode="preset"]');
       const customTopicColumn = document.querySelector('[data-topic-mode="custom"]');
@@ -696,9 +685,6 @@ const scrollRestoreScript = `
         if (presetTopicColumn && customTopicColumn) {
           presetTopicColumn.classList.toggle('is-selected', mode === 'preset');
           customTopicColumn.classList.toggle('is-selected', mode === 'custom');
-        }
-        if (customTopicInput && mode === 'preset') {
-          customTopicInput.value = '';
         }
       };
       presetTopicColumn?.addEventListener('click', () => updateTopicMode('preset'));
@@ -854,14 +840,19 @@ export const renderDashboard = (state: FrontendState): string => `
             <label for="briefing-model">AI 모델</label>
             <select id="briefing-model" name="modelKey">${renderModelOptions(state)}</select>
             <label for="briefing-source-limit-preset">뉴스 개수</label>
-            <div class="select-card-grid">${renderSourceLimitCards(state)}</div>
-            <div class="inline-row">
-              <select id="briefing-source-limit-preset" name="sourceLimitPreset">
-                ${renderSourceLimitOptions(state)}
-              </select>
-              <input id="briefing-source-limit" name="sourceLimit" type="number" min="1" max="20" value="${escapeHtml(
-                String(state.settings.sourceLimit)
-              )}" />
+            <div class="two-col-grid">
+              <section class="topic-column ${usesPresetSourceLimit(state.settings.sourceLimit) ? "is-selected" : ""}" data-source-limit-mode="preset">
+                <h3>선택 옵션</h3>
+                <select id="briefing-source-limit-preset" name="sourceLimitPreset">
+                  ${renderSourceLimitOptions(state)}
+                </select>
+              </section>
+              <section class="topic-column ${usesPresetSourceLimit(state.settings.sourceLimit) ? "" : "is-selected"}" data-source-limit-mode="custom">
+                <h3>직접 입력</h3>
+                <input id="briefing-source-limit" name="sourceLimit" type="number" min="1" max="20" value="${escapeHtml(
+                  String(state.settings.sourceLimit)
+                )}" />
+              </section>
             </div>
             <button type="submit">조건 저장</button>
           </form>
