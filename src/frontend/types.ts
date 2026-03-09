@@ -71,6 +71,7 @@ export interface FrontendState {
   recentPosts: FrontendRecentPost[];
   topicGroups: FrontendTopicGroup[];
   selectedTopic: string;
+  customTopicText?: string;
   complianceTargetPostTitle?: string;
   todayDraft?: TodayDraft;
   settings: FrontendSettingsState;

@@ -6,6 +6,8 @@ export interface TopicOption {
   query: string;
 }
 
+export const CUSTOM_TOPIC_PREFIX = "custom:";
+
 export interface TopicCategory {
   key: string;
   label: string;
@@ -86,9 +88,33 @@ for (const category of TOPIC_CATEGORIES) {
 
 export const DEFAULT_TOPIC: DraftTopic = "world:middle-east";
 
+export const isCustomTopic = (topic: string): boolean => topic.startsWith(CUSTOM_TOPIC_PREFIX);
+
+export const encodeCustomTopic = (input: string): DraftTopic =>
+  `${CUSTOM_TOPIC_PREFIX}${input.trim()}`;
+
+export const decodeCustomTopic = (topic: string): string | undefined =>
+  isCustomTopic(topic) ? topic.slice(CUSTOM_TOPIC_PREFIX.length).trim() : undefined;
+
 export const isValidTopic = (topic: string): topic is DraftTopic => topicMap.has(topic);
 
 export const resolveTopic = (topic: DraftTopic): { category: TopicCategory; topic: TopicOption } => {
+  const customTopic = decodeCustomTopic(topic);
+  if (customTopic) {
+    return {
+      category: {
+        key: "custom",
+        label: "직접 입력",
+        topics: []
+      },
+      topic: {
+        key: topic,
+        label: customTopic,
+        query: customTopic
+      }
+    };
+  }
+
   const resolved = topicMap.get(topic);
   if (!resolved) {
     throw new Error("Unsupported topic");

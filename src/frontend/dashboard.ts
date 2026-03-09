@@ -72,6 +72,13 @@ const styles = `
     font-size: 0.85rem;
     font-weight: 600;
     padding: 6px 10px;
+    cursor: pointer;
+  }
+
+  .settings-tab.is-active {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
   }
 
   .settings-grid {
@@ -123,6 +130,32 @@ const styles = `
     margin-bottom: 12px;
   }
 
+  .two-col-grid {
+    display: grid;
+    gap: 12px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .inline-row {
+    display: grid;
+    gap: 8px;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .topic-column,
+  .settings-section {
+    border: 1px solid #d9e1ef;
+    border-radius: 12px;
+    background: #fff;
+    padding: 12px;
+  }
+
+  .topic-column h3,
+  .settings-section h3 {
+    margin: 0 0 8px;
+    font-size: 0.96rem;
+  }
+
   .form-grid label {
     font-weight: 600;
   }
@@ -167,6 +200,10 @@ const styles = `
     margin: 6px 0 0;
     color: var(--muted);
     font-size: 0.88rem;
+  }
+
+  .settings-section[hidden] {
+    display: none;
   }
 
   .briefing-card {
@@ -270,6 +307,11 @@ const styles = `
     }
 
     .settings-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .two-col-grid,
+    .inline-row {
       grid-template-columns: 1fr;
     }
 
@@ -380,7 +422,7 @@ const renderModelOptions = (state: FrontendState): string =>
     .join("");
 
 const renderSourceLimitOptions = (state: FrontendState): string =>
-  [3, 5, 6, 8, 10]
+  [5, 10, 15, 20]
     .map(
       (count) =>
         `<option value="${count}" ${count === state.settings.sourceLimit ? "selected" : ""}>${count}개</option>`
@@ -401,15 +443,23 @@ const renderSettingsPanel = (state: FrontendState): string => `
   <article class="ops-panel" id="settings-panel">
     <h2>⚙️ 설정</h2>
     <div class="settings-tabs">
-      <span class="settings-tab">일반 설정</span>
-      <span class="settings-tab">CLI 도구</span>
-      <span class="settings-tab">OAuth 인증</span>
-      <span class="settings-tab">API 연동</span>
-      <span class="settings-tab">채널 메시지</span>
+      <button type="button" class="settings-tab is-active" data-settings-tab="general">일반 설정</button>
+      <button type="button" class="settings-tab" data-settings-tab="cli">CLI 도구</button>
+      <button type="button" class="settings-tab" data-settings-tab="oauth">OAuth 인증</button>
+      <button type="button" class="settings-tab" data-settings-tab="api">API 연동</button>
+      <button type="button" class="settings-tab" data-settings-tab="channel">채널 메시지</button>
     </div>
     <p class="ops-note">CLI 도구 상태를 확인하고 계정을 연결하면 브리핑 원문 AI 요약에 바로 반영됩니다.</p>
 
-    <div class="settings-grid">
+    <section class="settings-section" data-settings-panel="general">
+      <h3>일반 설정</h3>
+      <p class="ops-note">현재 브리핑에는 ${escapeHtml(
+        state.settings.activeBriefingModelLabel ?? "연결된 모델 없음"
+      )} 모델이 사용되며 기사 수는 ${escapeHtml(String(state.settings.sourceLimit))}개로 저장되어 있습니다.</p>
+    </section>
+
+    <section class="settings-section" data-settings-panel="cli" hidden>
+      <div class="settings-grid">
       <section class="settings-card">
         <h3>CLI 도구 상태</h3>
         <form method="post" action="/settings/tools/refresh" class="form-grid" data-return-anchor="#settings-panel">
@@ -455,7 +505,23 @@ const renderSettingsPanel = (state: FrontendState): string => `
         <p class="tool-meta">모델: ${escapeHtml(state.settings.codexModel ?? "모델 목록 없음")}</p>
         <p class="tool-meta">키: ${escapeHtml(state.settings.codexMaskedKey ?? "저장된 키 없음")}</p>
       </section>
-    </div>
+      </div>
+    </section>
+
+    <section class="settings-section" data-settings-panel="oauth" hidden>
+      <h3>OAuth 인증</h3>
+      <p class="ops-note">Gemini CLI처럼 브라우저 로그인 기반 도구는 실제 CLI 점검 성공 시에만 연결됨으로 표시됩니다.</p>
+    </section>
+
+    <section class="settings-section" data-settings-panel="api" hidden>
+      <h3>API 연동</h3>
+      <p class="ops-note">Codex 계열은 현재 이 프로젝트에서 API 키 기반 연결 방식을 사용합니다. 저장된 키가 있어야 브리핑 생성 모델로 활성화됩니다.</p>
+    </section>
+
+    <section class="settings-section" data-settings-panel="channel" hidden>
+      <h3>채널 메시지</h3>
+      <p class="ops-note">채널별 안내 문구와 운영 메시지는 추후 이 섹션에 연결할 수 있도록 탭 구조를 활성화했습니다.</p>
+    </section>
   </article>
 `;
 
@@ -535,6 +601,40 @@ const scrollRestoreScript = `
             } catch {}
           } else {
             removeStorage(anchorKey);
+          }
+        });
+      });
+
+      const presetSelect = document.getElementById('briefing-source-limit-preset');
+      const sourceInput = document.getElementById('briefing-source-limit');
+      if (presetSelect && sourceInput) {
+        presetSelect.addEventListener('change', () => {
+          sourceInput.value = presetSelect.value;
+        });
+        sourceInput.addEventListener('input', () => {
+          const matched = Array.from(presetSelect.options).find((option) => option.value === sourceInput.value);
+          if (matched) {
+            presetSelect.value = sourceInput.value;
+          }
+        });
+      }
+
+      const tabs = Array.from(document.querySelectorAll('[data-settings-tab]'));
+      const panels = Array.from(document.querySelectorAll('[data-settings-panel]'));
+      const activateSettingsTab = (targetKey) => {
+        tabs.forEach((tab) => {
+          tab.classList.toggle('is-active', tab.getAttribute('data-settings-tab') === targetKey);
+        });
+        panels.forEach((panel) => {
+          panel.hidden = panel.getAttribute('data-settings-panel') !== targetKey;
+        });
+      };
+
+      tabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+          const targetKey = tab.getAttribute('data-settings-tab');
+          if (targetKey) {
+            activateSettingsTab(targetKey);
           }
         });
       });
@@ -641,8 +741,15 @@ export const renderDashboard = (state: FrontendState): string => `
           <form class="form-grid" method="post" action="/settings/briefing-preferences" data-return-anchor="#today-draft-generator">
             <label for="briefing-model">AI 모델</label>
             <select id="briefing-model" name="modelKey">${renderModelOptions(state)}</select>
-            <label for="briefing-source-limit">뉴스 개수</label>
-            <select id="briefing-source-limit" name="sourceLimit">${renderSourceLimitOptions(state)}</select>
+            <label for="briefing-source-limit-preset">뉴스 개수</label>
+            <div class="inline-row">
+              <select id="briefing-source-limit-preset" name="sourceLimitPreset">
+                ${renderSourceLimitOptions(state)}
+              </select>
+              <input id="briefing-source-limit" name="sourceLimit" type="number" min="1" max="20" value="${escapeHtml(
+                String(state.settings.sourceLimit)
+              )}" />
+            </div>
             <button type="submit">조건 저장</button>
           </form>
           <p class="briefing-current">현재 선택: ${escapeHtml(
@@ -656,10 +763,22 @@ export const renderDashboard = (state: FrontendState): string => `
           <input type="hidden" name="sourceLimit" value="${escapeHtml(
             String(state.settings.sourceLimit)
           )}" />
-          <label for="today-topic">주제 선택</label>
-          <select id="today-topic" name="topic">
-            ${renderTopicOptions(state)}
-          </select>
+          <div class="two-col-grid">
+            <section class="topic-column">
+              <h3>주제 선택</h3>
+              <label for="today-topic">기본 주제</label>
+              <select id="today-topic" name="topic">
+                ${renderTopicOptions(state)}
+              </select>
+            </section>
+            <section class="topic-column">
+              <h3>직접 주제 입력</h3>
+              <label for="today-custom-topic">내가 쓰는 주제</label>
+              <input id="today-custom-topic" name="customTopic" placeholder="예: 반도체 공급망, 트럼프 관세, 엔비디아 실적" value="${escapeHtml(
+                state.customTopicText ?? ""
+              )}" />
+            </section>
+          </div>
           <button id="start-topic-crawl" type="submit" ${
             state.settings.activeBriefingModelKey ? "" : "disabled"
           }>시작</button>

@@ -885,7 +885,7 @@ export const buildTodayDraft = (
   nowIso: string = new Date().toISOString(),
   sourceLimit: number = 8
 ): TodayDraft => {
-  const limitedSourceCount = Math.min(10, Math.max(1, Math.trunc(sourceLimit)));
+  const limitedSourceCount = Math.min(20, Math.max(1, Math.trunc(sourceLimit)));
 
   if (items.length === 0) {
     return composeTodayDraft(topic, [], [], nowIso, defaultDraftTitle(topic, nowIso));
@@ -918,7 +918,7 @@ export const crawlAndDraftTodayPost = async (
     return buildTodayDraft(topic, [], nowIso, options.sourceLimit);
   }
 
-  const limitedSourceCount = Math.min(10, Math.max(1, Math.trunc(options.sourceLimit ?? 8)));
+  const limitedSourceCount = Math.min(20, Math.max(1, Math.trunc(options.sourceLimit ?? 8)));
   const limitedItems = items.slice(0, limitedSourceCount);
   const articleFetcher = options.articleFetcher ?? defaultArticleFetcher;
   const summarizer =

@@ -58,7 +58,7 @@ const normalize = (input: unknown): AppSettings => {
   const preferences = maybe.briefingPreferences;
   const sourceLimit =
     preferences && typeof preferences.sourceLimit === "number" && preferences.sourceLimit >= 1
-      ? Math.min(10, Math.max(1, Math.trunc(preferences.sourceLimit)))
+      ? Math.min(20, Math.max(1, Math.trunc(preferences.sourceLimit)))
       : 6;
 
   return {
@@ -131,7 +131,7 @@ export const createAppSettingsStore = (filePath: string) => {
       ...existing,
       briefingPreferences: {
         modelKey: input.modelKey,
-        sourceLimit: Math.min(10, Math.max(1, Math.trunc(input.sourceLimit)))
+        sourceLimit: Math.min(20, Math.max(1, Math.trunc(input.sourceLimit)))
       }
     });
   };

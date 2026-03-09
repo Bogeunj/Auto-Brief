@@ -24,7 +24,10 @@ import {
 import { applyTakedownTransition, createTakedownCase } from "./services/takedown.js";
 import { createPostFromTemplate } from "./services/templates.js";
 import {
+  decodeCustomTopic,
+  encodeCustomTopic,
   DEFAULT_TOPIC,
+  isCustomTopic,
   isValidTopic,
   listTopicCategories,
   resolveTopic
@@ -239,7 +242,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const modelOptions = buildModelOptions(appSettings.codexConnection, toolState);
     const activeModel = resolveActiveModelOption(modelOptions, requestedModelKey ?? appSettings.briefingPreferences?.modelKey);
     const sourceLimit = Math.min(
-      10,
+      20,
       Math.max(1, Math.trunc(requestedSourceLimit ?? appSettings.briefingPreferences?.sourceLimit ?? 6))
     );
 
@@ -387,7 +390,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       latestSelectedTopic = archivedBriefings[0].topic;
     }
 
-    if (!isValidTopic(latestSelectedTopic)) {
+    const currentTopicKey = String(latestSelectedTopic);
+    if (!isValidTopic(currentTopicKey) && !isCustomTopic(currentTopicKey)) {
       latestSelectedTopic = DEFAULT_TOPIC;
     }
 
@@ -445,6 +449,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         }))
       })),
       selectedTopic: latestSelectedTopic,
+      customTopicText: decodeCustomTopic(latestSelectedTopic),
       complianceTargetPostTitle,
       todayDraft: latestTodayDraft,
       settings: {
@@ -471,9 +476,10 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   app.post("/today-draft", async (req, res) => {
     const body = parseBody(
       z.object({
-        topic: topicSchema,
+        topic: z.string().min(1),
+        customTopic: z.string().optional(),
         modelKey: z.string().optional(),
-        sourceLimit: z.coerce.number().int().min(1).max(10).optional()
+        sourceLimit: z.coerce.number().int().min(1).max(20).optional()
       }),
       req,
       res
@@ -482,8 +488,24 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       return;
     }
 
+    const resolvedTopicInput = body.customTopic?.trim()
+      ? encodeCustomTopic(body.customTopic)
+      : body.topic;
+    const parsed = topicSchema.safeParse(resolvedTopicInput);
+    const customTopic = body.customTopic?.trim();
+    if (!parsed.success && !customTopic) {
+      res.status(400).send("invalid topic");
+      return;
+    }
+
+    const topicForDraft = customTopic
+      ? encodeCustomTopic(customTopic)
+      : parsed.success
+        ? parsed.data
+        : DEFAULT_TOPIC;
+
     try {
-      await generateTodayDraft(body.topic, body.modelKey, body.sourceLimit);
+      await generateTodayDraft(topicForDraft, body.modelKey, body.sourceLimit);
       res.redirect(303, "/#today-draft-generator");
     } catch (error) {
       res.status(502).send((error as Error).message);
@@ -552,7 +574,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const body = parseBody(
       z.object({
         modelKey: z.string().optional(),
-        sourceLimit: z.coerce.number().int().min(1).max(10)
+        sourceLimitPreset: z.coerce.number().int().min(1).max(20).optional(),
+        sourceLimit: z.coerce.number().int().min(1).max(20)
       }),
       req,
       res
@@ -568,7 +591,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     await settingsStore.updateBriefingPreferences({
       modelKey: activeModel?.key,
-      sourceLimit: body.sourceLimit
+      sourceLimit: body.sourceLimit || body.sourceLimitPreset || 6
     });
 
     res.redirect(303, "/#today-draft-generator");
@@ -577,9 +600,10 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   app.post("/api/drafts/today", async (req, res) => {
     const body = parseBody(
       z.object({
-        topic: topicSchema,
+        topic: z.string().min(1),
+        customTopic: z.string().optional(),
         modelKey: z.string().optional(),
-        sourceLimit: z.coerce.number().int().min(1).max(10).optional()
+        sourceLimit: z.coerce.number().int().min(1).max(20).optional()
       }),
       req,
       res
@@ -588,8 +612,15 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       return;
     }
 
+    const customTopic = body.customTopic?.trim();
+    const resolvedTopicInput = customTopic ? encodeCustomTopic(customTopic) : body.topic;
+    if (!isValidTopic(resolvedTopicInput) && !customTopic) {
+      res.status(400).json({ code: "INVALID_TOPIC", message: "invalid topic" });
+      return;
+    }
+
     try {
-      const generated = await generateTodayDraft(body.topic, body.modelKey, body.sourceLimit);
+      const generated = await generateTodayDraft(resolvedTopicInput, body.modelKey, body.sourceLimit);
       res.json({ ...generated.draft, postId: generated.postId, briefingId: generated.briefingId });
     } catch (error) {
       res.status(502).json({ code: "CRAWL_FAILED", message: (error as Error).message });
