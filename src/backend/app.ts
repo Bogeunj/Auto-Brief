@@ -83,6 +83,12 @@ interface ToolProbeState {
   codexConnected: boolean;
 }
 
+const CODEX_CANDIDATE_MODELS = ["gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4o", "gpt-4o-mini"];
+const GEMINI_CANDIDATE_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
+
+const uniqueStrings = (values: Array<string | undefined>): string[] =>
+  [...new Set(values.map((value) => value?.trim()).filter((value): value is string => Boolean(value)))];
+
 const topicSchema = z.string().refine((value) => isValidTopic(value), {
   message: "invalid topic"
 });
@@ -208,31 +214,37 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   };
 
   const buildModelOptions = (
-    codexConnection: Awaited<ReturnType<typeof settingsStore.read>>["codexConnection"],
+    appSettings: Awaited<ReturnType<typeof settingsStore.read>>,
     toolState: ToolProbeState
   ): ConnectedModelOption[] => {
-    const codexModel = codexConnection?.model ?? "gpt-4o-mini";
     const codexConnected = toolState.codexInstalled && toolState.codexConnected;
+    const codexModels = uniqueStrings([
+      appSettings.codexConnection?.model,
+      ...CODEX_CANDIDATE_MODELS
+    ]);
+    const geminiModels = uniqueStrings([
+      appSettings.geminiConnection?.model,
+      toolState.geminiModel,
+      ...GEMINI_CANDIDATE_MODELS
+    ]);
 
     return [
-      {
-        key: `codex:${codexModel}`,
-        label: `Codex CLI · ${codexModel}`,
-        provider: "codex",
-        model: codexModel,
+      ...codexModels.map((model) => ({
+        key: `codex:${model}`,
+        label: `Codex CLI · ${model}`,
+        provider: "codex" as const,
+        model,
         connected: codexConnected,
         disabledReason: codexConnected ? undefined : "Codex CLI 로그인 필요"
-      },
-      {
-        key: `gemini:${toolState.geminiModel ?? "gemini-2.5-flash"}`,
-        label: `Gemini CLI · ${toolState.geminiModel ?? "gemini-2.5-flash"}`,
-        provider: "gemini",
-        model: toolState.geminiModel ?? "gemini-2.5-flash",
+      })),
+      ...geminiModels.map((model) => ({
+        key: `gemini:${model}`,
+        label: `Gemini CLI · ${model}`,
+        provider: "gemini" as const,
+        model,
         connected: toolState.geminiInstalled && toolState.geminiConnected,
-        disabledReason: toolState.geminiInstalled
-          ? "Gemini OAuth 미확인"
-          : "Gemini CLI 미설치"
-      }
+        disabledReason: toolState.geminiInstalled ? "Gemini OAuth 미확인" : "Gemini CLI 미설치"
+      }))
     ];
   };
 
@@ -259,7 +271,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const resolvedTopic = resolveTopic(topic);
     const appSettings = await settingsStore.read();
     const toolState = await probeTools();
-    const modelOptions = buildModelOptions(appSettings.codexConnection, toolState);
+    const modelOptions = buildModelOptions(appSettings, toolState);
     const activeModel = resolveActiveModelOption(modelOptions, requestedModelKey ?? appSettings.briefingPreferences?.modelKey);
     const sourceLimit = Math.min(
       20,
@@ -378,7 +390,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       version: toolState.codexVersion ?? "미설치",
       installStatus: toolState.codexInstalled ? "설치됨" : "미설치",
       authStatus: codexConnected ? "연결됨" : "미연결",
-      modelStatus: codexConnected ? codexModel ?? "모델 목록 없음" : "모델 목록 없음"
+      modelStatus: codexModel ?? "모델 목록 없음"
     },
     {
       name: "Gemini CLI",
@@ -390,9 +402,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
           ? "연결됨"
           : "미연결"
         : "미설치",
-      modelStatus: toolState.geminiConnected
-        ? toolState.geminiModel ?? "모델 목록 없음"
-        : "모델 목록 없음"
+      modelStatus: toolState.geminiModel ?? "모델 목록 없음"
     },
     {
       name: "OpenCode",
@@ -410,7 +420,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const codexConnection = appSettings.codexConnection;
     const toolState = await probeTools();
     const codexConnected = toolState.codexInstalled && toolState.codexConnected;
-    const modelOptions = buildModelOptions(codexConnection, toolState);
+    const modelOptions = buildModelOptions(appSettings, toolState);
     const activeModel = resolveActiveModelOption(modelOptions, appSettings.briefingPreferences?.modelKey);
 
     if (archivedBriefings.length > 0 && !latestBriefingId) {
@@ -486,8 +496,10 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       settings: {
         codexConnected,
         codexAccountLabel: codexConnection?.accountLabel,
-        codexModel: codexConnection?.model,
+        codexModel: codexConnection?.model ?? CODEX_CANDIDATE_MODELS[0],
         codexMaskedKey: codexConnection ? maskApiKey(codexConnection.apiKey) : undefined,
+        geminiConnected: toolState.geminiInstalled && toolState.geminiConnected,
+        geminiModel: appSettings.geminiConnection?.model ?? toolState.geminiModel ?? GEMINI_CANDIDATE_MODELS[0],
         themeMode: appSettings.uiPreferences?.themeMode ?? "light",
         activeBriefingModelKey: activeModel?.key,
         activeBriefingModelLabel: activeModel?.label,
@@ -582,10 +594,18 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       return;
     }
 
+    const toolState = await probeTools(true);
+    if (!(toolState.codexInstalled && toolState.codexConnected)) {
+      pushChannelLog("Codex CLI 연결 실패 - codex login 세션이 확인되지 않았습니다.");
+      res.redirect(303, "/#settings-panel");
+      return;
+    }
+
     await settingsStore.connectCodex({
       accountLabel: body.accountLabel || "codex-main",
       model: body.model
     });
+    pushChannelLog(`Codex CLI 연결 저장 - 모델: ${body.model}`);
 
     res.redirect(303, "/#settings-panel");
   });
@@ -596,6 +616,37 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     } catch {}
     await settingsStore.disconnectCodex();
     await probeTools(true);
+    pushChannelLog("Codex CLI 연결 해제 요청 처리");
+    res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/gemini/connect", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        model: z.string().min(1)
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    const toolState = await probeTools(true);
+    if (!(toolState.geminiInstalled && toolState.geminiConnected)) {
+      pushChannelLog("Gemini CLI 연결 실패 - Gemini OAuth 세션이 확인되지 않았습니다.");
+      res.redirect(303, "/#settings-panel");
+      return;
+    }
+
+    await settingsStore.connectGemini({ model: body.model });
+    pushChannelLog(`Gemini CLI 연결 저장 - 모델: ${body.model}`);
+    res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/gemini/disconnect", async (_req, res) => {
+    await settingsStore.disconnectGemini();
+    pushChannelLog("Gemini CLI 연결 해제 - 앱에서 Gemini 선택을 제거했습니다.");
     res.redirect(303, "/#settings-panel");
   });
 
@@ -620,7 +671,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     const appSettings = await settingsStore.read();
     const toolState = await probeTools();
-    const modelOptions = buildModelOptions(appSettings.codexConnection, toolState);
+    const modelOptions = buildModelOptions(appSettings, toolState);
     const activeModel = resolveActiveModelOption(modelOptions, body.modelKey);
 
     await settingsStore.updateBriefingPreferences({

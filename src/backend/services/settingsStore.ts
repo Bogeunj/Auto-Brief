@@ -9,6 +9,12 @@ export interface CodexConnection {
   updatedAt: string;
 }
 
+export interface GeminiConnection {
+  model: string;
+  connectedAt: string;
+  updatedAt: string;
+}
+
 export interface BriefingPreferences {
   modelKey?: string;
   sourceLimit: number;
@@ -20,6 +26,7 @@ export interface UiPreferences {
 
 export interface AppSettings {
   codexConnection?: CodexConnection;
+  geminiConnection?: GeminiConnection;
   briefingPreferences?: BriefingPreferences;
   uiPreferences?: UiPreferences;
 }
@@ -33,6 +40,11 @@ const normalize = (input: unknown): AppSettings => {
     codexConnection?: {
       accountLabel?: unknown;
       apiKey?: unknown;
+      model?: unknown;
+      connectedAt?: unknown;
+      updatedAt?: unknown;
+    };
+    geminiConnection?: {
       model?: unknown;
       connectedAt?: unknown;
       updatedAt?: unknown;
@@ -62,6 +74,19 @@ const normalize = (input: unknown): AppSettings => {
         }
       : undefined;
 
+  const gemini = maybe.geminiConnection;
+  const normalizedGemini =
+    gemini &&
+    typeof gemini.model === "string" &&
+    typeof gemini.connectedAt === "string" &&
+    typeof gemini.updatedAt === "string"
+      ? {
+          model: gemini.model,
+          connectedAt: gemini.connectedAt,
+          updatedAt: gemini.updatedAt
+        }
+      : undefined;
+
   const preferences = maybe.briefingPreferences;
   const uiPreferences = maybe.uiPreferences;
   const sourceLimit =
@@ -71,6 +96,7 @@ const normalize = (input: unknown): AppSettings => {
 
   return {
     codexConnection: normalizedCodex,
+    geminiConnection: normalizedGemini,
     briefingPreferences: {
       modelKey: typeof preferences?.modelKey === "string" ? preferences.modelKey : undefined,
       sourceLimit
@@ -131,6 +157,29 @@ export const createAppSettingsStore = (filePath: string) => {
     return save(next);
   };
 
+  const connectGemini = async (input: { model: string }): Promise<AppSettings> => {
+    const existing = await read();
+    const nowIso = new Date().toISOString();
+
+    return save({
+      ...existing,
+      geminiConnection: {
+        model: input.model,
+        connectedAt: existing.geminiConnection?.connectedAt ?? nowIso,
+        updatedAt: nowIso
+      }
+    });
+  };
+
+  const disconnectGemini = async (): Promise<AppSettings> => {
+    const existing = await read();
+    const next: AppSettings = {
+      ...existing
+    };
+    delete next.geminiConnection;
+    return save(next);
+  };
+
   const updateBriefingPreferences = async (input: {
     modelKey?: string;
     sourceLimit: number;
@@ -161,6 +210,8 @@ export const createAppSettingsStore = (filePath: string) => {
     save,
     connectCodex,
     disconnectCodex,
+    connectGemini,
+    disconnectGemini,
     updateBriefingPreferences,
     updateUiPreferences
   };

@@ -86,6 +86,7 @@ describe("frontend dashboard", () => {
     expect(html).toContain("OAuth 인증");
     expect(html).toContain("채널 메시지");
     expect(html).toContain("action=\"/settings/codex/connect\"");
+    expect(html).toContain("action=\"/settings/gemini/connect\"");
   });
 
   it("renders recent draft list", () => {

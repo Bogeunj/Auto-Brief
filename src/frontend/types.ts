@@ -53,6 +53,8 @@ export interface FrontendSettingsState {
   codexAccountLabel?: string;
   codexModel?: string;
   codexMaskedKey?: string;
+  geminiConnected: boolean;
+  geminiModel?: string;
   themeMode: "light" | "dark";
   activeBriefingModelKey?: string;
   activeBriefingModelLabel?: string;

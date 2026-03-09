@@ -626,7 +626,7 @@ describe("backend api", () => {
     const root = await request(app).get("/");
     expect(root.status).toBe(200);
     expect(root.text).toContain("Codex CLI");
-    expect(root.text).toContain("CLI 세션");
+    expect(root.text).toContain("Codex CLI 로그인 연결");
 
     await rm(tempArchiveDir, { recursive: true, force: true });
   });

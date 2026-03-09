@@ -454,6 +454,25 @@ const renderModelOptions = (state: FrontendState): string =>
     )
     .join("");
 
+const renderProviderModelOptions = (state: FrontendState, provider: "codex" | "gemini"): string =>
+  (() => {
+    const filtered = state.settings.briefingModelOptions.filter((option) => option.provider === provider);
+    if (filtered.length === 0) {
+      return `<option value="">모델 없음</option>`;
+    }
+
+    return filtered
+      .map(
+        (option) =>
+          `<option value="${escapeHtml(option.model)}" ${
+            (provider === "codex" ? state.settings.codexModel : state.settings.geminiModel) === option.model
+              ? "selected"
+              : ""
+          }>${escapeHtml(option.model)}</option>`
+      )
+      .join("");
+  })();
+
 const renderSourceLimitOptions = (state: FrontendState): string =>
   [5, 10, 15, 20]
     .map(
@@ -519,16 +538,14 @@ const renderSettingsPanel = (state: FrontendState): string => `
 
       <section class="settings-card" data-cli-panel="codex">
         <h3>Codex CLI 로그인 연결</h3>
-        <p class="ops-note">Codex는 API 키 대신 로컬 codex login 세션을 사용합니다. 터미널에서 로그인한 뒤 여기서 모델만 저장하면 됩니다.</p>
+        <p class="ops-note">Codex는 로컬 codex login 세션을 사용합니다. 로그인된 상태에서 지원 모델을 선택하고 연결 저장을 누르면 브리핑 모델로 반영됩니다.</p>
         <form method="post" action="/settings/codex/connect" class="form-grid" data-return-anchor="#settings-panel">
           <label for="codex-account-label">계정 라벨</label>
           <input id="codex-account-label" name="accountLabel" value="${escapeHtml(
             state.settings.codexAccountLabel ?? "codex-main"
           )}" />
-          <label for="codex-model">메인 모델</label>
-          <input id="codex-model" name="model" value="${escapeHtml(
-            state.settings.codexModel ?? "gpt-4o-mini"
-          )}" required />
+          <label for="codex-model">지원 모델</label>
+          <select id="codex-model" name="model">${renderProviderModelOptions(state, "codex")}</select>
           <button type="submit">연결 저장</button>
         </form>
         <form method="post" action="/settings/codex/disconnect" class="form-grid" data-return-anchor="#settings-panel">
@@ -537,12 +554,23 @@ const renderSettingsPanel = (state: FrontendState): string => `
         <p class="tool-meta">상태: ${state.settings.codexConnected ? "연결됨" : "미연결"}</p>
         <p class="tool-meta">계정: ${escapeHtml(state.settings.codexAccountLabel ?? "-")}</p>
         <p class="tool-meta">모델: ${escapeHtml(state.settings.codexModel ?? "모델 목록 없음")}</p>
-        <p class="tool-meta">로그인 방식: CLI 세션</p>
+        <p class="tool-meta">추가 설정: 터미널에서 codex login, 필요 시 codex logout</p>
       </section>
 
       <section class="settings-card" data-cli-panel="gemini" hidden>
         <h3>Gemini CLI 로그인 연결</h3>
-        <p class="ops-note">Gemini는 로컬 CLI OAuth 세션을 점검해서 연결 여부를 표시합니다. 브라우저/터미널에서 Gemini 로그인 후 새로고침하면 연결 상태가 반영됩니다.</p>
+        <p class="ops-note">Gemini는 로컬 CLI OAuth 세션을 점검해서 연결 여부를 표시합니다. 로그인된 상태에서 모델을 선택하고 연결 저장을 누르면 브리핑에 사용됩니다.</p>
+        <form method="post" action="/settings/gemini/connect" class="form-grid" data-return-anchor="#settings-panel">
+          <label for="gemini-model">지원 모델</label>
+          <select id="gemini-model" name="model">${renderProviderModelOptions(state, "gemini")}</select>
+          <button type="submit">연결 저장</button>
+        </form>
+        <form method="post" action="/settings/gemini/disconnect" class="form-grid" data-return-anchor="#settings-panel">
+          <button type="submit">연결 해제</button>
+        </form>
+        <p class="tool-meta">상태: ${state.settings.geminiConnected ? "연결됨" : "미연결"}</p>
+        <p class="tool-meta">모델: ${escapeHtml(state.settings.geminiModel ?? "모델 목록 없음")}</p>
+        <p class="tool-meta">추가 설정: Gemini CLI 로그인 후 새로고침으로 상태 재점검</p>
       </section>
 
       <section class="settings-card" data-cli-panel="claude" hidden>
@@ -763,6 +791,9 @@ export const createDefaultFrontendState = (): FrontendState => ({
   selectedTopic: "world:middle-east",
   settings: {
     codexConnected: false,
+    codexModel: "gpt-5-mini",
+    geminiConnected: false,
+    geminiModel: "gemini-2.5-flash",
     themeMode: "light",
     activeBriefingModelKey: undefined,
     activeBriefingModelLabel: undefined,
@@ -774,7 +805,7 @@ export const createDefaultFrontendState = (): FrontendState => ({
         provider: "codex",
         model: "gpt-4o-mini",
         connected: false,
-        disabledReason: "Codex API 키 미연결"
+        disabledReason: "Codex CLI 로그인 필요"
       },
       {
         key: "gemini:gemini-2.5-flash",
