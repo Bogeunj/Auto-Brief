@@ -15,6 +15,12 @@ export interface GeminiConnection {
   updatedAt: string;
 }
 
+export interface ClaudeConnection {
+  model: string;
+  connectedAt: string;
+  updatedAt: string;
+}
+
 export interface BriefingPreferences {
   modelKey?: string;
   sourceLimit: number;
@@ -27,6 +33,7 @@ export interface UiPreferences {
 export interface AppSettings {
   codexConnection?: CodexConnection;
   geminiConnection?: GeminiConnection;
+  claudeConnection?: ClaudeConnection;
   briefingPreferences?: BriefingPreferences;
   uiPreferences?: UiPreferences;
 }
@@ -45,6 +52,11 @@ const normalize = (input: unknown): AppSettings => {
       updatedAt?: unknown;
     };
     geminiConnection?: {
+      model?: unknown;
+      connectedAt?: unknown;
+      updatedAt?: unknown;
+    };
+    claudeConnection?: {
       model?: unknown;
       connectedAt?: unknown;
       updatedAt?: unknown;
@@ -87,6 +99,19 @@ const normalize = (input: unknown): AppSettings => {
         }
       : undefined;
 
+  const claude = maybe.claudeConnection;
+  const normalizedClaude =
+    claude &&
+    typeof claude.model === "string" &&
+    typeof claude.connectedAt === "string" &&
+    typeof claude.updatedAt === "string"
+      ? {
+          model: claude.model,
+          connectedAt: claude.connectedAt,
+          updatedAt: claude.updatedAt
+        }
+      : undefined;
+
   const preferences = maybe.briefingPreferences;
   const uiPreferences = maybe.uiPreferences;
   const sourceLimit =
@@ -97,6 +122,7 @@ const normalize = (input: unknown): AppSettings => {
   return {
     codexConnection: normalizedCodex,
     geminiConnection: normalizedGemini,
+    claudeConnection: normalizedClaude,
     briefingPreferences: {
       modelKey: typeof preferences?.modelKey === "string" ? preferences.modelKey : undefined,
       sourceLimit
@@ -180,6 +206,29 @@ export const createAppSettingsStore = (filePath: string) => {
     return save(next);
   };
 
+  const connectClaude = async (input: { model: string }): Promise<AppSettings> => {
+    const existing = await read();
+    const nowIso = new Date().toISOString();
+
+    return save({
+      ...existing,
+      claudeConnection: {
+        model: input.model,
+        connectedAt: existing.claudeConnection?.connectedAt ?? nowIso,
+        updatedAt: nowIso
+      }
+    });
+  };
+
+  const disconnectClaude = async (): Promise<AppSettings> => {
+    const existing = await read();
+    const next: AppSettings = {
+      ...existing
+    };
+    delete next.claudeConnection;
+    return save(next);
+  };
+
   const updateBriefingPreferences = async (input: {
     modelKey?: string;
     sourceLimit: number;
@@ -212,6 +261,8 @@ export const createAppSettingsStore = (filePath: string) => {
     disconnectCodex,
     connectGemini,
     disconnectGemini,
+    connectClaude,
+    disconnectClaude,
     updateBriefingPreferences,
     updateUiPreferences
   };

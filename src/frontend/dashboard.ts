@@ -1,4 +1,9 @@
-import type { FrontendCompliance, FrontendState, FrontendCliToolStatus } from "./types.js";
+import type {
+  FrontendCompliance,
+  FrontendState,
+  FrontendCliToolStatus,
+  FrontendProviderAuthPanel
+} from "./types.js";
 
 const styles = `
   :root {
@@ -59,6 +64,7 @@ const styles = `
     margin: 0 0 10px;
     color: var(--muted);
     font-size: 0.95rem;
+    overflow-wrap: anywhere;
   }
 
   #today-draft-generator,
@@ -102,6 +108,7 @@ const styles = `
     border-radius: 12px;
     background: #f9fbff;
     padding: 12px;
+    min-width: 0;
   }
 
   .settings-card h3 {
@@ -132,6 +139,7 @@ const styles = `
     margin: 4px 0 0;
     font-size: 0.85rem;
     color: var(--muted);
+    overflow-wrap: anywhere;
   }
 
   .form-grid {
@@ -149,7 +157,8 @@ const styles = `
   .inline-row {
     display: grid;
     gap: 8px;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, max-content));
+    justify-content: start;
   }
 
   .topic-column,
@@ -180,7 +189,7 @@ const styles = `
   .provider-layout {
     display: grid;
     gap: 12px;
-    grid-template-columns: 260px 1fr;
+    grid-template-columns: minmax(220px, 260px) minmax(0, 1fr);
   }
 
   .topic-column h3,
@@ -208,6 +217,9 @@ const styles = `
     color: #fff;
     border-color: var(--accent);
     cursor: pointer;
+    justify-self: start;
+    width: auto;
+    max-width: 100%;
   }
 
   .briefing-grid {
@@ -250,6 +262,18 @@ const styles = `
     margin: 0 0 8px;
     font-size: 1.02rem;
     line-height: 1.4;
+  }
+
+  .briefing-heading-line {
+    margin: 0;
+  }
+
+  .briefing-subtitle {
+    margin: 0 0 12px;
+  }
+
+  .briefing-header-spacer {
+    height: 12px;
   }
 
   .briefing-card ul {
@@ -386,6 +410,22 @@ const renderCompliance = (compliance: FrontendCompliance[]): string => {
     .join("")}</ul>`;
 };
 
+const formatKoreanDate = (isoLike: string): string => {
+  const parsed = new Date(isoLike);
+  if (Number.isNaN(parsed.getTime())) {
+    return isoLike;
+  }
+
+  return `${parsed.getFullYear()}년 ${parsed.getMonth() + 1}월 ${parsed.getDate()}일`;
+};
+
+const renderDraftHeading = (title: string, topicLabel: string, createdAt: string): string => {
+  const cleanTitle = title.replace(/^\[[^\]]+\]\s*/, "").trim() || title;
+  return `<h3 class="briefing-heading-line">[${escapeHtml(formatKoreanDate(createdAt))}] ${escapeHtml(
+    topicLabel
+  )} 소식</h3><h3 class="briefing-subtitle">오늘의 한줄 평 : ${escapeHtml(cleanTitle)}</h3><div class="briefing-header-spacer" aria-hidden="true"></div>`;
+};
+
 const renderTodayDraft = (state: FrontendState): string => {
   if (!state.todayDraft) {
     return "<p class=\"briefing-empty\">아직 생성된 오늘의 게시물 초안이 없습니다.</p>";
@@ -394,31 +434,27 @@ const renderTodayDraft = (state: FrontendState): string => {
   const entries = state.todayDraft.entries;
   if (entries.length === 0) {
     return `
-      <h3>${escapeHtml(state.todayDraft.title)}</h3>
-      <p class="briefing-meta">${escapeHtml(state.todayDraft.createdAt)}</p>
+      ${renderDraftHeading(state.todayDraft.title, state.todayDraft.topicLabel, state.todayDraft.createdAt)}
       <p class="briefing-empty">수집된 출처가 부족하여 상세 브리핑 항목이 없습니다.</p>
     `;
   }
 
   return `
-    <h3>${escapeHtml(state.todayDraft.title)}</h3>
-    <p class="briefing-meta">생성 시각: ${escapeHtml(state.todayDraft.createdAt)}</p>
+    ${renderDraftHeading(state.todayDraft.title, state.todayDraft.topicLabel, state.todayDraft.createdAt)}
     <section class="briefing-grid">
       ${entries
         .map(
           (entry, index) => `
             <article class="briefing-card">
-              <h3>${index + 1}. [제목] ${escapeHtml(entry.sourceTitle)}</h3>
+              <h3>${index + 1}. <a class="briefing-link" href="${escapeHtml(
+                entry.sourceUrl
+              )}" target="_blank" rel="noreferrer">[${escapeHtml(entry.sourceName)}] ${escapeHtml(entry.sourceTitle)}</a></h3>
               <ul>
                 <li>${escapeHtml(entry.bullets[0])}</li>
                 <li>${escapeHtml(entry.bullets[1])}</li>
                 <li>${escapeHtml(entry.bullets[2])}</li>
               </ul>
               <p class="briefing-conclusion">결론: ${escapeHtml(entry.conclusion)}</p>
-              <p class="briefing-meta">${escapeHtml(entry.sourceName)} · ${escapeHtml(
-                entry.publishedAt
-              )}</p>
-              <a class="briefing-link" href="${escapeHtml(entry.sourceUrl)}" target="_blank" rel="noreferrer">원문 보기</a>
             </article>
           `
         )
@@ -488,6 +524,65 @@ const renderCliToolCard = (tool: FrontendCliToolStatus): string =>
     tool.installStatus
   )} · ${escapeHtml(tool.authStatus)}</p><p class="tool-meta">모델: ${escapeHtml(tool.modelStatus)}</p></button>`;
 
+const findCliTool = (
+  state: FrontendState,
+  provider: FrontendCliToolStatus["provider"]
+): FrontendCliToolStatus | undefined => state.settings.cliTools.find((tool) => tool.provider === provider);
+
+const renderProviderStatus = (tool: FrontendCliToolStatus | undefined): string =>
+  tool
+    ? `<p class="tool-meta">버전: ${escapeHtml(tool.version)} · 설치: ${escapeHtml(tool.installStatus)} · CLI 인증: ${escapeHtml(
+        tool.authStatus
+      )}</p><p class="tool-meta">모델 상태: ${escapeHtml(tool.modelStatus)}</p>`
+    : `<p class="tool-meta">도구 상태를 아직 불러오지 못했습니다.</p>`;
+
+const renderAuthModelOptions = (panel: FrontendProviderAuthPanel, state: FrontendState): string => {
+  if (panel.provider === "codex" || panel.provider === "gemini") {
+    return renderProviderModelOptions(state, panel.provider);
+  }
+
+  return ["claude-sonnet-4-5", "claude-opus-4-1"]
+    .map(
+      (model) =>
+        `<option value="${escapeHtml(model)}" ${panel.model === model ? "selected" : ""}>${escapeHtml(model)}</option>`
+    )
+    .join("");
+};
+
+const renderProviderAuthPanel = (state: FrontendState, panel: FrontendProviderAuthPanel): string => {
+  const tool = findCliTool(state, panel.provider);
+  const supportsDualLogin = panel.provider === "codex";
+  const actionBase = `/settings/${panel.provider}`;
+  const selectedModel = panel.model ?? "";
+  const loginStartControls = supportsDualLogin
+    ? `<div class="inline-row"><button type="submit" name="mode" value="browser">ChatGPT 로그인 시작</button><button type="submit" name="mode" value="device">디바이스 코드 로그인</button></div>`
+    : `<button type="submit" name="mode" value="browser">로그인 시작</button>`;
+
+  return `<section class="settings-card" data-cli-panel="${escapeHtml(panel.provider)}" ${
+    panel.provider === "codex" ? "" : "hidden"
+  }>
+        <h3>${escapeHtml(panel.title)}</h3>
+        <p class="ops-note">${escapeHtml(panel.description)}</p>
+        ${renderProviderStatus(tool)}
+        <form method="post" action="${escapeHtml(actionBase)}/login/start" class="form-grid" data-return-anchor="#settings-panel">
+          <label for="${escapeHtml(panel.provider)}-model">지원 모델</label>
+          <select id="${escapeHtml(panel.provider)}-model" name="model">${renderAuthModelOptions(panel, state)}</select>
+          ${loginStartControls}
+        </form>
+        ${panel.loginActive ? `<form method="post" action="${escapeHtml(actionBase)}/login/cancel" class="form-grid" data-return-anchor="#settings-panel"><button type="submit">로그인 대기 취소</button></form>` : ""}
+        ${panel.loginActive ? `<p class="tool-meta">현재 로그인 대기 중입니다. 인증이 완료되면 연결 상태를 다시 확인합니다.</p>` : ""}
+        ${panel.loginUrl ? `<p class="tool-meta">로그인 링크: <a class="briefing-link" href="${escapeHtml(panel.loginUrl)}" target="_blank" rel="noreferrer">${escapeHtml(panel.loginUrl)}</a></p>` : ""}
+        ${panel.deviceCode ? `<p class="tool-meta">일회용 코드: ${escapeHtml(panel.deviceCode)}</p>` : ""}
+        ${panel.loginMessage ? `<p class="tool-meta">안내: ${escapeHtml(panel.loginMessage)}</p>` : ""}
+        <form method="post" action="${escapeHtml(actionBase)}/disconnect" class="form-grid" data-return-anchor="#settings-panel">
+          <button type="submit">연결 해제</button>
+        </form>
+        <p class="tool-meta">앱 연결 상태: ${panel.connected ? "연결됨" : "미연결"}</p>
+        <p class="tool-meta">모델: ${escapeHtml(panel.model ?? "모델 목록 없음")}</p>
+        <p class="tool-meta">추가 설정: 로그인 성공 시 현재 선택 모델로 자동 연결되며, 연결 해제 후에는 앱 저장 설정도 함께 정리됩니다.</p>
+      </section>`;
+};
+
 const renderPipelineStatus = (state: FrontendState): string => `
   <ul class="status-list">
     <li><span class="status-key">draft</span> (${state.pipelineCounts.draft}) - 오늘의 게시물 생성 직후 등록되는 검수 대기 문서</li>
@@ -536,55 +631,7 @@ const renderSettingsPanel = (state: FrontendState): string => `
         <div class="tool-status-list">${state.settings.cliTools.map(renderCliToolCard).join("")}</div>
       </section>
 
-      <section class="settings-card" data-cli-panel="codex">
-        <h3>Codex CLI 로그인 연결</h3>
-        <p class="ops-note">Codex는 로그인 완료 시 자동으로 연결됩니다. 원하는 로그인 방식만 시작하면 됩니다.</p>
-        <form method="post" action="/settings/codex/login/start" class="form-grid" data-return-anchor="#settings-panel">
-          <div class="inline-row">
-            <button type="submit" name="mode" value="browser">ChatGPT 로그인 시작</button>
-            <button type="submit" name="mode" value="device">디바이스 코드 로그인</button>
-          </div>
-        </form>
-        ${state.settings.codexLoginActive ? `<form method="post" action="/settings/codex/login/cancel" class="form-grid" data-return-anchor="#settings-panel"><button type="submit">로그인 대기 취소</button></form>` : ""}
-        ${state.settings.codexLoginActive ? `<p class="tool-meta">현재 로그인 대기 중입니다. 브라우저 인증을 마치면 Codex CLI가 세션을 저장합니다.</p>` : ""}
-        ${state.settings.codexLoginUrl ? `<p class="tool-meta">로그인 링크: <a class="briefing-link" href="${escapeHtml(
-          state.settings.codexLoginUrl
-        )}" target="_blank" rel="noreferrer">${escapeHtml(state.settings.codexLoginUrl)}</a></p>` : ""}
-        ${state.settings.codexDeviceCode ? `<p class="tool-meta">일회용 코드: ${escapeHtml(
-          state.settings.codexDeviceCode
-        )}</p>` : ""}
-        ${state.settings.codexLoginMessage ? `<p class="tool-meta">안내: ${escapeHtml(
-          state.settings.codexLoginMessage
-        )}</p>` : ""}
-        <form method="post" action="/settings/codex/disconnect" class="form-grid" data-return-anchor="#settings-panel">
-          <button type="submit">연결 해제</button>
-        </form>
-        <p class="tool-meta">상태: ${state.settings.codexConnected ? "연결됨" : "미연결"}</p>
-        <p class="tool-meta">계정: ${escapeHtml(state.settings.codexAccountLabel ?? "-")}</p>
-        <p class="tool-meta">모델: ${escapeHtml(state.settings.codexModel ?? state.settings.activeBriefingModelLabel ?? "모델 목록 없음")}</p>
-        <p class="tool-meta">추가 설정: 로그인 성공 시 현재 선택 모델로 자동 연결되며, 해제 시 codex logout도 함께 수행</p>
-      </section>
-
-      <section class="settings-card" data-cli-panel="gemini" hidden>
-        <h3>Gemini CLI 로그인 연결</h3>
-        <p class="ops-note">Gemini는 로컬 CLI OAuth 세션을 점검해서 연결 여부를 표시합니다. 로그인된 상태에서 모델을 선택하고 연결 저장을 누르면 브리핑에 사용됩니다.</p>
-        <form method="post" action="/settings/gemini/connect" class="form-grid" data-return-anchor="#settings-panel">
-          <label for="gemini-model">지원 모델</label>
-          <select id="gemini-model" name="model">${renderProviderModelOptions(state, "gemini")}</select>
-          <button type="submit">연결 저장</button>
-        </form>
-        <form method="post" action="/settings/gemini/disconnect" class="form-grid" data-return-anchor="#settings-panel">
-          <button type="submit">연결 해제</button>
-        </form>
-        <p class="tool-meta">상태: ${state.settings.geminiConnected ? "연결됨" : "미연결"}</p>
-        <p class="tool-meta">모델: ${escapeHtml(state.settings.geminiModel ?? "모델 목록 없음")}</p>
-        <p class="tool-meta">추가 설정: Gemini CLI 로그인 후 새로고침으로 상태 재점검</p>
-      </section>
-
-      <section class="settings-card" data-cli-panel="claude" hidden>
-        <h3>Claude Code</h3>
-        <p class="ops-note">현재 이 프로젝트에서는 Claude Code를 브리핑 생성 모델로 연결하지 않습니다.</p>
-      </section>
+      ${state.settings.providerAuthPanels.map((panel) => renderProviderAuthPanel(state, panel)).join("")}
 
       <section class="settings-card" data-cli-panel="opencode" hidden>
         <h3>OpenCode</h3>
@@ -768,8 +815,8 @@ const scrollRestoreScript = `
       });
 
       const shell = document.querySelector('.ops-shell');
-      const codexLoginRefresh = shell?.getAttribute('data-codex-login-refresh') === 'true';
-      if (codexLoginRefresh) {
+      const providerLoginRefresh = shell?.getAttribute('data-provider-login-refresh') === 'true';
+      if (providerLoginRefresh) {
         window.setTimeout(() => {
           window.location.reload();
         }, 4000);
@@ -837,6 +884,32 @@ export const createDefaultFrontendState = (): FrontendState => ({
         disabledReason: "Gemini OAuth 미확인"
       }
     ],
+    providerAuthPanels: [
+      {
+        provider: "codex",
+        title: "Codex CLI 로그인 연결",
+        description: "Codex는 로그인 완료 시 자동으로 연결됩니다. 원하는 로그인 방식만 시작하면 됩니다.",
+        connected: false,
+        model: "gpt-5.4",
+        canDisconnect: true
+      },
+      {
+        provider: "gemini",
+        title: "Gemini CLI 로그인 연결",
+        description: "Gemini는 Codex와 같은 패널 흐름으로 연결되며, 로그인 시작 시 현재 CLI 인증 세션을 점검하고 성공하면 자동으로 연결합니다.",
+        connected: false,
+        model: "gemini-2.5-flash",
+        canDisconnect: true
+      },
+      {
+        provider: "claude",
+        title: "Claude Code 로그인 연결",
+        description: "Claude도 같은 패널 구조를 사용합니다. 현재는 설치 여부와 인증 상태를 점검해 연결 가능 여부를 안내합니다.",
+        connected: false,
+        model: "claude-sonnet-4-5",
+        canDisconnect: true
+      }
+    ],
     cliTools: [
       {
         name: "Claude Code",
@@ -876,8 +949,8 @@ export const createDefaultFrontendState = (): FrontendState => ({
 
 export const renderDashboard = (state: FrontendState): string => `
   <style>${styles}</style>
-  <main class="ops-shell" data-theme="${escapeHtml(state.settings.themeMode)}" data-codex-login-active="${escapeHtml(String(Boolean(state.settings.codexLoginActive)))}" data-codex-login-refresh="${escapeHtml(
-    String(Boolean(state.settings.codexLoginActive) || (!state.settings.codexConnected && /Successfully logged in/i.test(state.settings.codexLoginMessage ?? "")))
+  <main class="ops-shell" data-theme="${escapeHtml(state.settings.themeMode)}" data-provider-login-refresh="${escapeHtml(
+    String(state.settings.providerAuthPanels.some((panel) => panel.loginActive))
   )}">
     <header class="ops-panel" style="grid-column:1/-1">
       <h1>오늘의 브리핑 스튜디오</h1>

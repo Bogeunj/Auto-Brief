@@ -87,7 +87,8 @@ describe("frontend dashboard", () => {
     expect(html).toContain("채널 메시지");
     expect(html).toContain("action=\"/settings/codex/login/start\"");
     expect(html).toContain("ChatGPT 로그인 시작");
-    expect(html).toContain("action=\"/settings/gemini/connect\"");
+    expect(html).toContain("action=\"/settings/gemini/login/start\"");
+    expect(html).toContain("action=\"/settings/claude/login/start\"");
   });
 
   it("renders recent draft list", () => {
@@ -174,11 +175,15 @@ describe("frontend dashboard", () => {
     };
 
     const html = renderDashboard(state);
-    expect(html).toContain("[제목] World headline");
+    expect(html).toContain("[2026년 3월 3일] 중동 분쟁 소식");
+    expect(html).toContain("오늘의 한줄 평 : 월드 데일리 브리핑");
+    expect(html).toContain("[News Example] World headline");
     expect(html).toContain("요약1");
     expect(html).toContain("요약2");
     expect(html).toContain("요약3");
     expect(html).toContain("결론: 결론 문장");
-    expect(html).toContain("https://news.example/world");
+    expect(html).toContain("href=\"https://news.example/world\"");
+    expect(html).not.toContain("생성 시각:");
+    expect(html).not.toContain("News Example · 2026-03-03T00:00:00.000Z");
   });
 });

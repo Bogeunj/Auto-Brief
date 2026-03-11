@@ -28,6 +28,40 @@ const SAMPLE_RSS = `<?xml version="1.0" encoding="UTF-8"?>
   </channel>
 </rss>`;
 
+const SAMPLE_RSS_FOUR_ITEMS = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title><![CDATA[Alpha]]></title>
+      <link>https://news.example/alpha</link>
+      <pubDate>Tue, 03 Mar 2026 08:00:00 GMT</pubDate>
+      <description><![CDATA[Alpha snippet]]></description>
+      <source url="https://news.example">News Example</source>
+    </item>
+    <item>
+      <title><![CDATA[Beta]]></title>
+      <link>https://news.example/beta</link>
+      <pubDate>Tue, 03 Mar 2026 09:00:00 GMT</pubDate>
+      <description><![CDATA[Beta snippet]]></description>
+      <source url="https://news.example">News Example</source>
+    </item>
+    <item>
+      <title><![CDATA[Gamma]]></title>
+      <link>https://news.example/gamma</link>
+      <pubDate>Tue, 03 Mar 2026 10:00:00 GMT</pubDate>
+      <description><![CDATA[Gamma snippet]]></description>
+      <source url="https://news.example">News Example</source>
+    </item>
+    <item>
+      <title><![CDATA[Delta]]></title>
+      <link>https://news.example/delta</link>
+      <pubDate>Tue, 03 Mar 2026 11:00:00 GMT</pubDate>
+      <description><![CDATA[Delta snippet]]></description>
+      <source url="https://news.example">News Example</source>
+    </item>
+  </channel>
+</rss>`;
+
 describe("crawler service", () => {
   it("TC-F2-BE-001 parses RSS items into normalized fields", () => {
     const items = parseRssItems(SAMPLE_RSS);
@@ -197,6 +231,55 @@ describe("crawler service", () => {
     expect(summarizer).toHaveBeenCalled();
     expect(draft.entries).toHaveLength(0);
     expect(draft.body).toContain("요약 가능한 기사 없음");
+  });
+
+  it("fills the requested source limit with later successful items", async () => {
+    const summarizer = vi.fn(async (input: {
+      item: {
+        title: string;
+      };
+    }) => {
+      if (input.item.title === "Alpha") {
+        throw new Error("LLM timeout");
+      }
+
+      return {
+        sourceTitle: `${input.item.title} 핵심 흐름 정리`,
+        bullets: [
+          "첫 번째 핵심 요약 문장을 충분한 길이로 작성했습니다.",
+          "두 번째 핵심 요약 문장도 기사 사실 위주로 정리했습니다.",
+          "세 번째 핵심 요약 문장에는 후속 관전 포인트를 담았습니다."
+        ] as [string, string, string],
+        conclusion: `${input.item.title} 관련 핵심 관전 포인트를 한 문장으로 정리했습니다.`
+      };
+    });
+
+    const draft = await (crawlAndDraftTodayPost as unknown as (
+      topic: DraftTopic,
+      fetcher: (url: string) => Promise<string>,
+      nowIso: string,
+      options?: {
+        sourceLimit?: number;
+        articleFetcher?: (url: string) => Promise<string | undefined>;
+        summarizer?: (input: unknown) => Promise<unknown>;
+      }
+    ) => Promise<ReturnType<typeof buildTodayDraft>>)(
+      "market:crypto:bitcoin",
+      async () => SAMPLE_RSS_FOUR_ITEMS,
+      "2026-03-03T10:00:00.000Z",
+      {
+        sourceLimit: 2,
+        articleFetcher: async () => "원문 본문",
+        summarizer: summarizer as unknown as (input: unknown) => Promise<unknown>
+      }
+    );
+
+    expect(draft.entries).toHaveLength(2);
+    expect(draft.sources).toHaveLength(2);
+    expect(draft.entries.map((entry) => entry.sourceTitle)).toEqual([
+      "Beta 핵심 흐름 정리",
+      "Gamma 핵심 흐름 정리"
+    ]);
   });
 
   it("TC-UX3-CRAWL-004 uses AI title generator output for draft title", async () => {

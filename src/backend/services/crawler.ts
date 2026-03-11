@@ -635,17 +635,10 @@ const requestCodexCliJson = async <T>(
   ].join("\n\n");
 
   const tempDir = await mkdtemp(join(tmpdir(), "codex-briefing-"));
-  const schemaPath = join(tempDir, "schema.json");
   const outputPath = join(tempDir, "result.txt");
 
   try {
     const codexHome = await ensureCodexHome();
-    await writeFile(
-      schemaPath,
-      JSON.stringify({ type: "object", additionalProperties: true }),
-      "utf8"
-    );
-
     await execFileAsync(
       "codex",
       [
@@ -653,8 +646,6 @@ const requestCodexCliJson = async <T>(
         "--skip-git-repo-check",
         "--sandbox",
         "read-only",
-        "--output-schema",
-        schemaPath,
         "--output-last-message",
         outputPath,
         "-m",
@@ -974,7 +965,7 @@ export const parseRssItems = (rssXml: string): CrawledNewsItem[] => {
     return baseItem;
   });
 
-  return parsedItems.filter((item): item is CrawledNewsItem => item !== undefined).slice(0, 10);
+  return parsedItems.filter((item): item is CrawledNewsItem => item !== undefined);
 };
 
 export const buildTodayDraft = (
@@ -1017,7 +1008,6 @@ export const crawlAndDraftTodayPost = async (
   }
 
   const limitedSourceCount = Math.min(20, Math.max(1, Math.trunc(options.sourceLimit ?? 8)));
-  const limitedItems = items.slice(0, limitedSourceCount);
   const articleFetcher = options.articleFetcher ?? defaultArticleFetcher;
   const summarizer =
     options.summarizer ?? ((input: SummarizerInput) => defaultSummarizer(input, options.openAiConfig));
@@ -1026,7 +1016,7 @@ export const crawlAndDraftTodayPost = async (
     ((input: DraftTitleInput) => generateAiDraftTitle(input, options.openAiConfig));
 
   const enrichedItems = await Promise.all(
-    limitedItems.map(async (item): Promise<EnrichedNewsItem> => {
+    items.map(async (item): Promise<EnrichedNewsItem> => {
       try {
         const articleText = await articleFetcher(item.url);
         if (articleText && articleText.trim().length > 0) {
@@ -1052,8 +1042,9 @@ export const crawlAndDraftTodayPost = async (
   const successfulEntries = resolvedEntries.filter(
     (resolved): resolved is { item: EnrichedNewsItem; entry: DraftEntry } => resolved.entry !== undefined
   );
-  const summarizedItems = successfulEntries.map((resolved) => resolved.item);
-  const entries = successfulEntries.map((resolved) => resolved.entry);
+  const selectedEntries = successfulEntries.slice(0, limitedSourceCount);
+  const summarizedItems = selectedEntries.map((resolved) => resolved.item);
+  const entries = selectedEntries.map((resolved) => resolved.entry);
   const title = await resolveDraftTitle(topic, nowIso, summarizedItems, draftTitleGenerator);
 
   return composeTodayDraft(topic, summarizedItems, entries, nowIso, title);

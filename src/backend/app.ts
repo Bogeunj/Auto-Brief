@@ -64,6 +64,7 @@ interface BuildAppOptions {
 }
 
 type BriefingProviderKey = "codex" | "gemini";
+type AuthProviderKey = "codex" | "gemini" | "claude";
 
 interface ConnectedModelOption {
   key: string;
@@ -79,12 +80,17 @@ interface ToolProbeState {
   geminiVersion?: string;
   geminiConnected: boolean;
   geminiModel?: string;
+  claudeInstalled: boolean;
+  claudeVersion?: string;
+  claudeConnected: boolean;
+  claudeModel?: string;
   codexInstalled: boolean;
   codexVersion?: string;
   codexConnected: boolean;
 }
 
-interface CodexLoginState {
+interface ProviderLoginState {
+  provider: AuthProviderKey;
   mode: "browser" | "device";
   url?: string;
   code?: string;
@@ -93,9 +99,12 @@ interface CodexLoginState {
   active?: boolean;
 }
 
-interface PendingCodexConfig {
+interface PendingProviderConfig {
+  provider: AuthProviderKey;
   model: string;
 }
+
+const CLAUDE_CANDIDATE_MODELS = ["claude-sonnet-4-5", "claude-opus-4-1"];
 
 const CODEX_CANDIDATE_MODELS = [
   "gpt-5.4",
@@ -118,15 +127,6 @@ const uniqueStrings = (values: Array<string | undefined>): string[] =>
 const topicSchema = z.string().refine((value) => isValidTopic(value), {
   message: "invalid topic"
 });
-
-const parseJsonFence = <T>(raw: string): T | undefined => {
-  const cleaned = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
-  try {
-    return JSON.parse(cleaned) as T;
-  } catch {
-    return undefined;
-  }
-};
 
 const CODEX_HOME_DIR = resolve(process.cwd(), "data", "codex-home");
 
@@ -171,9 +171,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   let latestBriefingId: string | undefined;
   let latestSelectedTopic: DraftTopic = DEFAULT_TOPIC;
   let toolProbeCache: { value: ToolProbeState; checkedAt: number } | undefined;
-  let latestCodexLoginState: CodexLoginState | undefined;
-  let activeCodexLoginProcess: ChildProcess | undefined;
-  let pendingCodexConfig: PendingCodexConfig | undefined;
+  const latestProviderLoginState: Partial<Record<AuthProviderKey, ProviderLoginState>> = {};
+  const activeProviderLoginProcess: Partial<Record<AuthProviderKey, ChildProcess>> = {};
+  const pendingProviderConfig: Partial<Record<AuthProviderKey, PendingProviderConfig>> = {};
   const channelLogs: string[] = [];
 
   const pushChannelLog = (message: string): void => {
@@ -183,7 +183,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     }
   };
 
-  const parseCodexLoginState = (output: string, mode: "browser" | "device"): CodexLoginState => {
+  const parseCodexLoginState = (output: string, mode: "browser" | "device"): ProviderLoginState => {
     const urlMatch = output.match(/https:\/\/[^\s]+/);
     const deviceCodeMatch =
       mode === "device"
@@ -191,6 +191,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         : undefined;
 
     return {
+      provider: "codex",
       mode,
       url: urlMatch?.[0],
       code: deviceCodeMatch?.[1],
@@ -199,20 +200,21 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     };
   };
 
-  const stopActiveCodexLogin = (): void => {
-    if (!activeCodexLoginProcess || activeCodexLoginProcess.killed) {
-      activeCodexLoginProcess = undefined;
+  const stopActiveProviderLogin = (provider: AuthProviderKey): void => {
+    const active = activeProviderLoginProcess[provider];
+    if (!active || active.killed) {
+      delete activeProviderLoginProcess[provider];
       return;
     }
 
     try {
-      activeCodexLoginProcess.kill("SIGTERM");
+      active.kill("SIGTERM");
     } catch {}
-    activeCodexLoginProcess = undefined;
+    delete activeProviderLoginProcess[provider];
   };
 
-  const startCodexLogin = async (mode: "browser" | "device"): Promise<CodexLoginState> => {
-    stopActiveCodexLogin();
+  const startCodexLogin = async (mode: "browser" | "device"): Promise<ProviderLoginState> => {
+    stopActiveProviderLogin("codex");
     const codexHome = await ensureCodexHome();
 
     const args = ["login"];
@@ -227,23 +229,23 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         CODEX_HOME: codexHome
       }
     });
-    activeCodexLoginProcess = child;
+    activeProviderLoginProcess.codex = child;
 
     let combinedOutput = "";
 
-    const updateState = (): CodexLoginState => {
+    const updateState = (): ProviderLoginState => {
       const parsed = parseCodexLoginState(combinedOutput, mode);
-      latestCodexLoginState = {
+      latestProviderLoginState.codex = {
         ...parsed,
         active: child.exitCode === null
       };
-      return latestCodexLoginState;
+      return latestProviderLoginState.codex;
     };
 
-    return await new Promise<CodexLoginState>((resolve) => {
+    return await new Promise<ProviderLoginState>((resolve) => {
       let settled = false;
 
-      const settle = (state: CodexLoginState): void => {
+      const settle = (state: ProviderLoginState): void => {
         if (settled) {
           return;
         }
@@ -282,16 +284,16 @@ export const buildApp = (options: BuildAppOptions = {}) => {
           ...updateState(),
           active: false
         };
-        activeCodexLoginProcess = undefined;
+        delete activeProviderLoginProcess.codex;
         const refreshedTools = await probeTools(true);
-        latestCodexLoginState = {
+        latestProviderLoginState.codex = {
           ...finalState,
           active: false,
           message: finalState.message || (refreshedTools.codexConnected ? "Successfully logged in" : finalState.message)
         };
         if (refreshedTools.codexConnected) {
           const currentSettings = await settingsStore.read();
-          const nextConfig = pendingCodexConfig ?? {
+          const nextConfig = pendingProviderConfig.codex ?? {
             model: currentSettings.codexConnection?.model ?? CODEX_CANDIDATE_MODELS[0]
           };
           await settingsStore.connectCodex({
@@ -300,8 +302,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
           });
           pushChannelLog("Codex CLI 로그인 완료가 감지되었습니다.");
         }
-        pendingCodexConfig = undefined;
-        settle(latestCodexLoginState);
+        delete pendingProviderConfig.codex;
+        settle(latestProviderLoginState.codex);
       });
 
       setTimeout(() => {
@@ -315,6 +317,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       return {
         geminiInstalled: false,
         geminiConnected: false,
+        claudeInstalled: false,
+        claudeConnected: false,
         codexInstalled: true,
         codexVersion: "codex-cli 0.106.0",
         codexConnected: true
@@ -328,6 +332,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const nextState: ToolProbeState = {
       geminiInstalled: false,
       geminiConnected: false,
+      claudeInstalled: false,
+      claudeConnected: false,
       codexInstalled: false,
       codexConnected: false
     };
@@ -342,24 +348,43 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     if (nextState.geminiInstalled) {
       try {
-        const { stdout } = await execFileAsync(
+        const geminiProbeModel = process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
+        await execFileAsync(
           "gemini",
           [
             "-p",
-            'Return only JSON: {"ok":true}',
-            "--output-format",
-            "json",
+            "Reply with READY only.",
             "-m",
-            process.env.GEMINI_MODEL ?? "gemini-2.5-flash"
+            geminiProbeModel
           ],
           { timeout: 15000, maxBuffer: 1024 * 1024 }
         );
-        const parsed = JSON.parse(stdout) as { response?: string };
-        const result = parseJsonFence<{ ok?: boolean }>(parsed.response ?? "");
-        nextState.geminiConnected = Boolean(result?.ok);
-        nextState.geminiModel = process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
+        nextState.geminiConnected = true;
+        nextState.geminiModel = geminiProbeModel;
       } catch {
         nextState.geminiConnected = false;
+      }
+    }
+
+    try {
+      const { stdout, stderr } = await execFileAsync("claude", ["--version"], { timeout: 5000 });
+      nextState.claudeInstalled = true;
+      nextState.claudeVersion = stdout.trim() || stderr.trim() || "claude";
+    } catch {
+      nextState.claudeInstalled = false;
+    }
+
+    if (nextState.claudeInstalled) {
+      try {
+        const { stdout, stderr } = await execFileAsync("claude", ["auth", "status"], {
+          timeout: 8000,
+          maxBuffer: 1024 * 1024
+        });
+        const combined = `${stdout}\n${stderr}`;
+        nextState.claudeConnected = /logged in|authenticated|signed in/i.test(combined);
+        nextState.claudeModel = CLAUDE_CANDIDATE_MODELS[0];
+      } catch {
+        nextState.claudeConnected = false;
       }
     }
 
@@ -399,7 +424,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     appSettings: Awaited<ReturnType<typeof settingsStore.read>>,
     toolState: ToolProbeState
   ): ConnectedModelOption[] => {
-    const codexConnected = toolState.codexInstalled && toolState.codexConnected;
+    const codexConnected = Boolean(appSettings.codexConnection) && toolState.codexInstalled && toolState.codexConnected;
+    const geminiConnected = Boolean(appSettings.geminiConnection) && toolState.geminiInstalled && toolState.geminiConnected;
     const codexModels = uniqueStrings([
       appSettings.codexConnection?.model,
       ...CODEX_CANDIDATE_MODELS
@@ -424,7 +450,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         label: `Gemini CLI · ${model}`,
         provider: "gemini" as const,
         model,
-        connected: toolState.geminiInstalled && toolState.geminiConnected,
+        connected: geminiConnected,
         disabledReason: toolState.geminiInstalled ? "Gemini OAuth 미확인" : "Gemini CLI 미설치"
       }))
     ];
@@ -554,24 +580,28 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   };
 
   const buildCliTools = (
-    codexConnected: boolean,
     codexModel: string | undefined,
+    claudeModel: string | undefined,
     toolState: ToolProbeState
   ): FrontendCliToolStatus[] => [
     {
       name: "Claude Code",
       provider: "claude",
-      version: "미설치",
-      installStatus: "미설치",
-      authStatus: "미설치",
-      modelStatus: "모델 목록 없음"
+      version: toolState.claudeVersion ?? "미설치",
+      installStatus: toolState.claudeInstalled ? "설치됨" : "미설치",
+      authStatus: toolState.claudeInstalled
+        ? toolState.claudeConnected
+          ? "연결됨"
+          : "미연결"
+        : "미설치",
+      modelStatus: claudeModel ?? toolState.claudeModel ?? "모델 목록 없음"
     },
     {
       name: "Codex CLI",
       provider: "codex",
       version: toolState.codexVersion ?? "미설치",
       installStatus: toolState.codexInstalled ? "설치됨" : "미설치",
-      authStatus: codexConnected ? "연결됨" : "미연결",
+      authStatus: toolState.codexInstalled ? (toolState.codexConnected ? "연결됨" : "미연결") : "미설치",
       modelStatus: codexModel ?? "모델 목록 없음"
     },
     {
@@ -600,11 +630,30 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const archivedBriefings = await archive.list();
     const appSettings = await settingsStore.read();
     const codexConnection = appSettings.codexConnection;
-    const shouldForceProbe = Boolean(latestCodexLoginState?.active) || /Successfully logged in/i.test(latestCodexLoginState?.message ?? "");
+    const shouldForceProbe = ["codex", "gemini", "claude"].some((provider) =>
+      Boolean(latestProviderLoginState[provider as AuthProviderKey]?.active)
+    );
     const toolState = await probeTools(shouldForceProbe);
-    const codexConnected = toolState.codexInstalled && toolState.codexConnected;
+    const codexConnected = Boolean(appSettings.codexConnection) && toolState.codexInstalled && toolState.codexConnected;
+    const visibleCodexLoginState =
+      codexConnected && !latestProviderLoginState.codex?.active
+        ? /Successfully logged in/i.test(latestProviderLoginState.codex?.message ?? "")
+          ? {
+              ...latestProviderLoginState.codex,
+              url: undefined,
+              code: undefined,
+              message: "Codex CLI 로그인 세션이 확인되었습니다.",
+              active: false
+            }
+          : undefined
+        : latestProviderLoginState.codex;
+    const visibleGeminiLoginState = latestProviderLoginState.gemini;
+    const visibleClaudeLoginState = latestProviderLoginState.claude;
     const modelOptions = buildModelOptions(appSettings, toolState);
     const activeModel = resolveActiveModelOption(modelOptions, appSettings.briefingPreferences?.modelKey);
+    const geminiConnected = Boolean(appSettings.geminiConnection) && toolState.geminiInstalled && toolState.geminiConnected;
+    const claudeConnected = Boolean(appSettings.claudeConnection) && toolState.claudeInstalled && toolState.claudeConnected;
+    const claudeModel = appSettings.claudeConnection?.model ?? toolState.claudeModel ?? CLAUDE_CANDIDATE_MODELS[0];
 
     if (archivedBriefings.length > 0 && !latestBriefingId) {
       latestBriefingId = archivedBriefings[0].id;
@@ -681,19 +730,62 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         codexAccountLabel: codexConnection?.accountLabel,
         codexModel: codexConnection?.model ?? CODEX_CANDIDATE_MODELS[0],
         codexMaskedKey: codexConnection ? maskApiKey(codexConnection.apiKey) : undefined,
-        codexLoginUrl: latestCodexLoginState?.url,
-        codexDeviceCode: latestCodexLoginState?.code,
-        codexLoginMode: latestCodexLoginState?.mode,
-        codexLoginMessage: latestCodexLoginState?.message,
-        codexLoginActive: latestCodexLoginState?.active,
-        geminiConnected: toolState.geminiInstalled && toolState.geminiConnected,
+        codexLoginUrl: visibleCodexLoginState?.url,
+        codexDeviceCode: visibleCodexLoginState?.code,
+        codexLoginMode: visibleCodexLoginState?.mode,
+        codexLoginMessage: visibleCodexLoginState?.message,
+        codexLoginActive: visibleCodexLoginState?.active,
+        geminiConnected,
         geminiModel: appSettings.geminiConnection?.model ?? toolState.geminiModel ?? GEMINI_CANDIDATE_MODELS[0],
         themeMode: appSettings.uiPreferences?.themeMode ?? "light",
         activeBriefingModelKey: activeModel?.key,
         activeBriefingModelLabel: activeModel?.label,
         briefingModelOptions: modelOptions,
+        providerAuthPanels: [
+          {
+            provider: "codex",
+            title: "Codex CLI 로그인 연결",
+            description: "Codex는 로그인 완료 시 자동으로 연결됩니다. 원하는 로그인 방식만 시작하면 됩니다.",
+            connected: codexConnected,
+            model: codexConnection?.model ?? CODEX_CANDIDATE_MODELS[0],
+            loginActive: visibleCodexLoginState?.active,
+            loginMode: visibleCodexLoginState?.mode,
+            loginUrl: visibleCodexLoginState?.url,
+            deviceCode: visibleCodexLoginState?.code,
+            loginMessage: visibleCodexLoginState?.message,
+            canDisconnect: true
+          },
+          {
+            provider: "gemini",
+            title: "Gemini CLI 로그인 연결",
+            description:
+              "Gemini는 Codex와 같은 패널 흐름으로 연결되며, 로그인 시작 시 현재 CLI 인증 세션을 점검하고 성공하면 자동으로 연결합니다.",
+            connected: geminiConnected,
+            model: appSettings.geminiConnection?.model ?? toolState.geminiModel ?? GEMINI_CANDIDATE_MODELS[0],
+            loginActive: visibleGeminiLoginState?.active,
+            loginMode: visibleGeminiLoginState?.mode,
+            loginUrl: visibleGeminiLoginState?.url,
+            deviceCode: visibleGeminiLoginState?.code,
+            loginMessage: visibleGeminiLoginState?.message,
+            canDisconnect: true
+          },
+          {
+            provider: "claude",
+            title: "Claude Code 로그인 연결",
+            description:
+              "Claude도 같은 패널 구조를 사용합니다. 현재는 설치 여부와 인증 상태를 점검해 연결 가능 여부를 안내합니다.",
+            connected: claudeConnected,
+            model: claudeModel,
+            loginActive: visibleClaudeLoginState?.active,
+            loginMode: visibleClaudeLoginState?.mode,
+            loginUrl: visibleClaudeLoginState?.url,
+            deviceCode: visibleClaudeLoginState?.code,
+            loginMessage: visibleClaudeLoginState?.message,
+            canDisconnect: true
+          }
+        ],
         sourceLimit: appSettings.briefingPreferences?.sourceLimit ?? 6,
-        cliTools: buildCliTools(codexConnected, codexConnection?.model, toolState)
+        cliTools: buildCliTools(codexConnection?.model, claudeModel, toolState)
       }
     };
   };
@@ -769,6 +861,31 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     res.redirect(303, "/#compliance-panel");
   });
 
+  const setProviderLoginState = (provider: AuthProviderKey, state: Omit<ProviderLoginState, "provider">): void => {
+    latestProviderLoginState[provider] = {
+      provider,
+      ...state
+    };
+  };
+
+  const connectGeminiFromSession = async (model: string): Promise<boolean> => {
+    const toolState = await probeTools(true);
+    if (!(toolState.geminiInstalled && toolState.geminiConnected)) {
+      return false;
+    }
+    await settingsStore.connectGemini({ model });
+    return true;
+  };
+
+  const connectClaudeFromSession = async (model: string): Promise<boolean> => {
+    const toolState = await probeTools(true);
+    if (!(toolState.claudeInstalled && toolState.claudeConnected)) {
+      return false;
+    }
+    await settingsStore.connectClaude({ model });
+    return true;
+  };
+
   app.post("/settings/codex/connect", async (req, res) => {
     const body = parseBody(
       z.object({
@@ -811,10 +928,11 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       return;
     }
 
-    pendingCodexConfig = {
+    pendingProviderConfig.codex = {
+      provider: "codex",
       model: body.model?.trim() || (await settingsStore.read()).codexConnection?.model || CODEX_CANDIDATE_MODELS[0]
     };
-    const selectedCodexModel = pendingCodexConfig.model;
+    const selectedCodexModel = pendingProviderConfig.codex.model;
 
     const currentToolState = await probeTools(true);
     if (currentToolState.codexInstalled && currentToolState.codexConnected) {
@@ -822,13 +940,13 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         accountLabel: "codex-main",
         model: selectedCodexModel
       });
-      pendingCodexConfig = undefined;
+      delete pendingProviderConfig.codex;
       pushChannelLog(`Codex CLI가 이미 로그인되어 있어 바로 연결했습니다. 모델: ${selectedCodexModel}`);
       res.redirect(303, "/#settings-panel");
       return;
     }
 
-    latestCodexLoginState = await startCodexLogin(body.mode);
+    latestProviderLoginState.codex = await startCodexLogin(body.mode);
     pushChannelLog(
       body.mode === "device"
         ? "Codex CLI 디바이스 코드 로그인을 시작했습니다. 설정 패널의 코드와 링크를 확인하세요."
@@ -839,11 +957,11 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   });
 
   app.post("/settings/codex/login/cancel", async (_req, res) => {
-    stopActiveCodexLogin();
-    pendingCodexConfig = undefined;
-    if (latestCodexLoginState) {
-      latestCodexLoginState = {
-        ...latestCodexLoginState,
+    stopActiveProviderLogin("codex");
+    delete pendingProviderConfig.codex;
+    if (latestProviderLoginState.codex) {
+      latestProviderLoginState.codex = {
+        ...latestProviderLoginState.codex,
         active: false,
         message: "Codex 로그인 대기를 취소했습니다."
       };
@@ -853,8 +971,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   });
 
   app.post("/settings/codex/disconnect", async (_req, res) => {
-    stopActiveCodexLogin();
-    pendingCodexConfig = undefined;
+    stopActiveProviderLogin("codex");
+    delete pendingProviderConfig.codex;
+    delete latestProviderLoginState.codex;
     try {
       const codexHome = await ensureCodexHome();
       await execFileAsync("codex", ["logout"], {
@@ -883,21 +1002,164 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       return;
     }
 
-    const toolState = await probeTools(true);
-    if (!(toolState.geminiInstalled && toolState.geminiConnected)) {
+    if (!(await connectGeminiFromSession(body.model))) {
       pushChannelLog("Gemini CLI 연결 실패 - Gemini OAuth 세션이 확인되지 않았습니다.");
       res.redirect(303, "/#settings-panel");
       return;
     }
 
-    await settingsStore.connectGemini({ model: body.model });
+    setProviderLoginState("gemini", {
+      mode: "browser",
+      active: false,
+      message: "Gemini CLI 인증 세션이 확인되었습니다.",
+      capturedAt: new Date().toISOString()
+    });
     pushChannelLog(`Gemini CLI 연결 저장 - 모델: ${body.model}`);
+    res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/gemini/login/start", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        mode: z.enum(["browser", "device"]).default("browser"),
+        model: z.string().optional()
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    const selectedModel = body.model?.trim() || (await settingsStore.read()).geminiConnection?.model || GEMINI_CANDIDATE_MODELS[0];
+    pendingProviderConfig.gemini = {
+      provider: "gemini",
+      model: selectedModel
+    };
+    setProviderLoginState("gemini", {
+      mode: body.mode,
+      active: true,
+      message: "Gemini CLI 인증 세션을 점검하고 있습니다.",
+      capturedAt: new Date().toISOString()
+    });
+
+    if (await connectGeminiFromSession(selectedModel)) {
+      setProviderLoginState("gemini", {
+        mode: body.mode,
+        active: false,
+        message: "Gemini CLI 인증 세션이 확인되었습니다.",
+        capturedAt: new Date().toISOString()
+      });
+      delete pendingProviderConfig.gemini;
+      pushChannelLog(`Gemini CLI 인증 세션 확인 후 바로 연결했습니다. 모델: ${selectedModel}`);
+    } else {
+      setProviderLoginState("gemini", {
+        mode: body.mode,
+        active: false,
+        message:
+          "Gemini CLI는 웹에서 직접 OAuth를 시작할 수 없습니다. 터미널에서 `gemini`를 실행한 뒤 `/auth login`을 완료하고 다시 로그인 시작을 눌러 주세요.",
+        capturedAt: new Date().toISOString()
+      });
+      delete pendingProviderConfig.gemini;
+      pushChannelLog("Gemini CLI 로그인 확인 실패 - 터미널에서 /auth login 완료가 필요합니다.");
+    }
+
+    await probeTools(true);
+    res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/gemini/login/cancel", async (_req, res) => {
+    stopActiveProviderLogin("gemini");
+    delete pendingProviderConfig.gemini;
+    setProviderLoginState("gemini", {
+      mode: "browser",
+      active: false,
+      message: "Gemini 로그인 확인 대기를 취소했습니다.",
+      capturedAt: new Date().toISOString()
+    });
+    pushChannelLog("Gemini CLI 로그인 확인 대기를 취소했습니다.");
     res.redirect(303, "/#settings-panel");
   });
 
   app.post("/settings/gemini/disconnect", async (_req, res) => {
     await settingsStore.disconnectGemini();
+    delete latestProviderLoginState.gemini;
     pushChannelLog("Gemini CLI 연결 해제 - 앱에서 Gemini 선택을 제거했습니다.");
+    res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/claude/login/start", async (req, res) => {
+    const body = parseBody(
+      z.object({
+        mode: z.enum(["browser", "device"]).default("browser"),
+        model: z.string().optional()
+      }),
+      req,
+      res
+    );
+    if (!body) {
+      return;
+    }
+
+    const selectedModel = body.model?.trim() || (await settingsStore.read()).claudeConnection?.model || CLAUDE_CANDIDATE_MODELS[0];
+    pendingProviderConfig.claude = {
+      provider: "claude",
+      model: selectedModel
+    };
+    const toolState = await probeTools(true);
+    if (!toolState.claudeInstalled) {
+      delete pendingProviderConfig.claude;
+      setProviderLoginState("claude", {
+        mode: body.mode,
+        active: false,
+        message: "Claude Code CLI가 설치되어 있지 않습니다. 설치 후 다시 로그인 시작을 눌러 주세요.",
+        capturedAt: new Date().toISOString()
+      });
+      pushChannelLog("Claude Code 로그인 시작 실패 - CLI가 설치되어 있지 않습니다.");
+      res.redirect(303, "/#settings-panel");
+      return;
+    }
+
+    if (await connectClaudeFromSession(selectedModel)) {
+      setProviderLoginState("claude", {
+        mode: body.mode,
+        active: false,
+        message: "Claude Code 인증 세션이 확인되었습니다.",
+        capturedAt: new Date().toISOString()
+      });
+      delete pendingProviderConfig.claude;
+      pushChannelLog(`Claude Code 인증 세션 확인 후 연결했습니다. 모델: ${selectedModel}`);
+    } else {
+      setProviderLoginState("claude", {
+        mode: body.mode,
+        active: false,
+        message: "Claude Code CLI의 인증 상태를 자동 확인하지 못했습니다. 터미널에서 Claude 인증을 완료한 뒤 다시 로그인 시작을 눌러 주세요.",
+        capturedAt: new Date().toISOString()
+      });
+      delete pendingProviderConfig.claude;
+      pushChannelLog("Claude Code 로그인 확인 실패 - 수동 인증 확인이 필요합니다.");
+    }
+
+    res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/claude/login/cancel", async (_req, res) => {
+    stopActiveProviderLogin("claude");
+    delete pendingProviderConfig.claude;
+    setProviderLoginState("claude", {
+      mode: "browser",
+      active: false,
+      message: "Claude 로그인 확인 대기를 취소했습니다.",
+      capturedAt: new Date().toISOString()
+    });
+    pushChannelLog("Claude Code 로그인 확인 대기를 취소했습니다.");
+    res.redirect(303, "/#settings-panel");
+  });
+
+  app.post("/settings/claude/disconnect", async (_req, res) => {
+    await settingsStore.disconnectClaude();
+    delete latestProviderLoginState.claude;
+    pushChannelLog("Claude Code 연결 해제 - 앱에서 Claude 선택을 제거했습니다.");
     res.redirect(303, "/#settings-panel");
   });
 

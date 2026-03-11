@@ -48,6 +48,20 @@ export interface FrontendModelOption {
   disabledReason?: string;
 }
 
+export interface FrontendProviderAuthPanel {
+  provider: "codex" | "gemini" | "claude";
+  title: string;
+  description: string;
+  connected: boolean;
+  model?: string;
+  loginActive?: boolean;
+  loginMode?: "browser" | "device";
+  loginUrl?: string;
+  deviceCode?: string;
+  loginMessage?: string;
+  canDisconnect: boolean;
+}
+
 export interface FrontendSettingsState {
   codexConnected: boolean;
   codexAccountLabel?: string;
@@ -64,6 +78,7 @@ export interface FrontendSettingsState {
   activeBriefingModelKey?: string;
   activeBriefingModelLabel?: string;
   briefingModelOptions: FrontendModelOption[];
+  providerAuthPanels: FrontendProviderAuthPanel[];
   sourceLimit: number;
   cliTools: FrontendCliToolStatus[];
 }
