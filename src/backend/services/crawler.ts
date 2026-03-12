@@ -220,8 +220,30 @@ const ensureSentenceEnding = (value: string): string => {
   return /[.!?。]$|다\.$/.test(trimmed) ? trimmed : `${trimmed}.`;
 };
 
+const textHash = (value: string): number =>
+  Array.from(value).reduce((acc, char) => (acc * 31 + char.charCodeAt(0)) >>> 0, 7);
+
+const rewriteCommaDrivenSentence = (value: string, mode: "title" | "conclusion"): string => {
+  const cleaned = sanitizeSentence(value);
+  if (!cleaned.includes(",")) {
+    return cleaned;
+  }
+
+  if (mode === "title") {
+    return cleaned.replace(/\s*,\s*/g, " ").replace(/\s+/g, " ").trim();
+  }
+
+  const connectors = [" 그리고 ", " 그러니 ", " 여기서 ", " 결국은 ", " 다만 "];
+  let offset = 0;
+  const seed = textHash(cleaned);
+  return cleaned
+    .replace(/\s*,\s*/g, () => connectors[(seed + offset++) % connectors.length])
+    .replace(/\s+/g, " ")
+    .trim();
+};
+
 const normalizeTitleTone = (value: string): string =>
-  sanitizePrefix(value)
+  rewriteCommaDrivenSentence(sanitizePrefix(value), "title")
     .replace(/[!?]{2,}/g, (match) => match[0])
     .replace(/\s+([!?])$/g, "$1")
     .trim();
@@ -232,7 +254,7 @@ const conclusionSoundsFormulaic = (value: string): boolean =>
   );
 
 const softenConclusionTone = (value: string): string =>
-  sanitizeSentence(value)
+  rewriteCommaDrivenSentence(value, "conclusion")
     .replace(/관전 포인트다\.$/g, "눈여겨볼 대목입니다.")
     .replace(/핵심 포인트다\.$/g, "핵심적으로 봐야 할 대목입니다.")
     .replace(/중요한 포인트다\.$/g, "중요하게 볼 부분입니다.")
@@ -361,9 +383,9 @@ const buildDefaultConclusion = (item: EnrichedNewsItem, bullets: [string, string
     `${basis} 여기서 한 번 더 힘이 붙을지, 아니면 숨 고르기로 돌아설지 체크할 차례입니다.`,
     `${basis} 이 대목은 숫자 하나보다 다음 반응이 더 궁금해지는 장면입니다.`,
     `${basis} 그래서 이번 기사에서는 숫자보다도 다음 한 수가 더 눈에 들어옵니다.`,
-    `${basis} 여기서는 결론을 서두르기보다, 시장이 어떤 표정으로 답하는지 보는 편이 낫겠습니다.`,
+    `${basis} 여기서는 결론을 서두르기보다 시장이 어떤 표정으로 답하는지 보는 편이 낫겠습니다.`,
     `${basis} 결국 이 흐름은 말보다 다음 움직임이 더 솔직하게 보여줄 가능성이 큽니다.`,
-    `${basis} 여기서 한 가지 분명한 건, 다음 업데이트가 생각보다 더 재미있어질 수 있다는 점입니다!`
+    `${basis} 여기서 한 가지 분명한 건 다음 업데이트가 생각보다 더 재미있어질 수 있다는 점입니다!`
   ];
   const seed = `${item.source}:${item.title}`.length % templates.length;
   return templates[seed];
@@ -854,13 +876,18 @@ const summarizeWithAi = async (
       "원문 제목의 첫 구절이나 핵심 명사 배열을 그대로 따라 쓰지 말고, 같은 단어를 써야 하더라도 관점·어순·표현을 한 번 비틀어 사람이 다시 붙인 제목처럼 쓴다.",
       "기사 헤드라인처럼 딱딱하거나 홍보 문구처럼 쓰지 말고, 사람이 직접 브리핑하며 붙인 듯 자연스럽고 살짝 재치 있는 톤으로 쓴다.",
       "전체적으로 너무 진지한 기사체로만 밀지 말고, 읽는 맛이 조금 살아나게 표현을 고른다.",
-      "너무 가볍거나 장난스럽게 쓰지 말고, 말장난·밈·과한 비유는 금지하며 느낌표나 물음표, 드문 이모티콘/기호는 필요할 때만 제목 끝이나 중간에 1개 정도 자연스럽게 쓸 수 있다.",
+      "기사마다 제목 문장 구조를 일부러 다르게 가져가고, '앞부분, 뒷부분'처럼 쉼표로 둘을 가르는 패턴을 반복하지 않는다.",
+      "제목에서는 쉼표를 웬만하면 쓰지 않는다. 숫자 구분처럼 꼭 필요한 경우가 아니면 다른 어순이나 표현으로 풀어 쓴다.",
+      "어떤 제목은 단정형, 어떤 제목은 질문형, 어떤 제목은 리듬감 있는 구절형처럼 변주를 주되 억지스럽지는 않게 쓴다.",
+      "너무 가볍거나 장난스럽게 쓰지 말고, 말장난·밈·과한 비유는 금지하되 느낌표나 물음표, 드문 이모티콘/기호는 문장 분위기에 맞으면 자연스럽게 활용한다.",
       "bullets는 서로 겹치지 않는 3개의 완결형 문장이고 각 문장은 기사 사실에 근거해야 한다.",
       "conclusion은 단정적 전망 대신 지금 더 봐야 할 대목이나 남은 변수 한 가지를 26~60자 한 문장으로 정리한다.",
       "여러 기사 결론이 서로 비슷해 보이지 않게, 기사마다 어감과 마무리 표현을 분명히 다르게 쓴다.",
       "'보인다', '전망이다', '포인트다', '지켜봐야 한다'처럼 판에 박힌 종결은 최대한 피하고, 기사마다 다른 말맛으로 마무리한다.",
       "결론 문장도 너무 근엄하게만 쓰지 말고, 사람이 한 줄 코멘트를 남기듯 약간의 온기와 개성을 담는다.",
-      "결론 문장에서는 필요할 때만 느낌표, 물음표, 드문 이모티콘/기호를 1개 정도 자연스럽게 쓸 수 있지만 매 기사마다 반복해서 쓰지는 않는다.",
+      "결론에서도 쉼표로 앞뒤를 자르는 비슷한 문장 패턴을 반복하지 말고, 기사마다 문장 호흡과 리듬을 다르게 가져간다.",
+      "결론에서도 쉼표를 웬만하면 피하고, 접속 표현이나 어순 전환으로 자연스럽게 이어간다.",
+      "결론 문장에서도 느낌표, 물음표, 드문 이모티콘/기호를 분위기에 맞게 자연스럽게 활용하되, 모든 기사에 똑같이 반복해서 붙이지는 않는다.",
       "반드시 JSON만 반환한다. schema: {sourceTitle:string, bullets:string[3], conclusion:string}"
     ].join(" "),
     {
@@ -927,7 +954,10 @@ const generateAiDraftTitle = async (
       "입력 원문을 읽고 기사 제목을 그대로 복사하지 말고 오늘의 공통 흐름을 22~42자 한국어 제목으로 다시 쓴다.",
       "신문 기사 헤드라인처럼 딱딱하게 쓰지 말고, 사람이 직접 붙인 오늘의 한줄 평처럼 자연스럽고 살짝 재치 있는 톤으로 쓴다.",
       "전체적으로 너무 점잖기만 한 제목보다, 읽는 순간 흐름이 잡히면서도 한 끗 살아 있는 표현을 고른다.",
-      "지나치게 가볍거나 장난스럽게 쓰지 말고, 말장난·밈·과한 비유는 피하며 느낌표나 물음표, 드문 이모티콘/기호는 필요할 때만 제목 끝이나 중간에 1개 정도 쓸 수 있다.",
+      "메인 제목도 늘 같은 구조로 쓰지 말고, 쉼표로 앞뒤를 자르는 패턴이 반복되지 않게 문장 구성을 바꾼다.",
+      "메인 제목에서도 쉼표는 웬만하면 쓰지 말고, 다른 리듬과 어순으로 풀어 쓴다.",
+      "어떤 날은 짧게 툭 던지고, 어떤 날은 질문형이나 감탄형 뉘앙스를 살리되 과하지 않게 조절한다.",
+      "지나치게 가볍거나 장난스럽게 쓰지 말고, 말장난·밈·과한 비유는 피하되 느낌표나 물음표, 드문 이모티콘/기호는 문장 분위기에 맞으면 자연스럽게 활용한다.",
       "과장 표현, 물음표형 낚시 제목, 매체명 반복을 금지한다.",
       "반드시 JSON만 반환한다. schema: {title:string}"
     ].join(" "),
