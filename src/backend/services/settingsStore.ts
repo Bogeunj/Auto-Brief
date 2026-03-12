@@ -73,12 +73,11 @@ const normalize = (input: unknown): AppSettings => {
   const codex = maybe.codexConnection;
   const normalizedCodex =
     codex &&
-    typeof codex.accountLabel === "string" &&
     typeof codex.model === "string" &&
     typeof codex.connectedAt === "string" &&
     typeof codex.updatedAt === "string"
       ? {
-          accountLabel: codex.accountLabel,
+          accountLabel: typeof codex.accountLabel === "string" ? codex.accountLabel : "codex-main",
           apiKey: typeof codex.apiKey === "string" ? codex.apiKey : undefined,
           model: codex.model,
           connectedAt: codex.connectedAt,

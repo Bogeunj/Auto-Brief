@@ -62,6 +62,47 @@ const SAMPLE_RSS_FOUR_ITEMS = `<?xml version="1.0" encoding="UTF-8"?>
   </channel>
 </rss>`;
 
+const SAMPLE_RSS_DIVERSE = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title><![CDATA[Major A1]]></title>
+      <link>https://major.example/a1</link>
+      <pubDate>Tue, 03 Mar 2026 08:00:00 GMT</pubDate>
+      <description><![CDATA[Major A1 snippet with enough detail.]]></description>
+      <source url="https://major.example">Major News</source>
+    </item>
+    <item>
+      <title><![CDATA[Major A2]]></title>
+      <link>https://major.example/a2</link>
+      <pubDate>Tue, 03 Mar 2026 08:10:00 GMT</pubDate>
+      <description><![CDATA[Major A2 snippet with enough detail.]]></description>
+      <source url="https://major.example">Major News</source>
+    </item>
+    <item>
+      <title><![CDATA[Major A3]]></title>
+      <link>https://major.example/a3</link>
+      <pubDate>Tue, 03 Mar 2026 08:20:00 GMT</pubDate>
+      <description><![CDATA[Major A3 snippet with enough detail.]]></description>
+      <source url="https://major.example">Major News</source>
+    </item>
+    <item>
+      <title><![CDATA[Indie B1]]></title>
+      <link>https://indie-b.example/b1</link>
+      <pubDate>Tue, 03 Mar 2026 08:30:00 GMT</pubDate>
+      <description><![CDATA[Indie B1 snippet with enough detail.]]></description>
+      <source url="https://indie-b.example">Indie B</source>
+    </item>
+    <item>
+      <title><![CDATA[Indie C1]]></title>
+      <link>https://indie-c.example/c1</link>
+      <pubDate>Tue, 03 Mar 2026 08:40:00 GMT</pubDate>
+      <description><![CDATA[Indie C1 snippet with enough detail.]]></description>
+      <source url="https://indie-c.example">Indie C</source>
+    </item>
+  </channel>
+</rss>`;
+
 describe("crawler service", () => {
   it("TC-F2-BE-001 parses RSS items into normalized fields", () => {
     const items = parseRssItems(SAMPLE_RSS);
@@ -110,6 +151,17 @@ describe("crawler service", () => {
     expect(draft.entries[0].sourceTitle).not.toBe("Bitcoin rises 3%");
   });
 
+  it("prefers diverse sources before repeating the same outlet in fallback draft", () => {
+    const draft = buildTodayDraft(
+      "market:crypto:bitcoin",
+      parseRssItems(SAMPLE_RSS_DIVERSE),
+      "2026-03-03T10:00:00.000Z",
+      3
+    );
+
+    expect(draft.sources.map((item) => item.source)).toEqual(["Major News", "Indie B", "Indie C"]);
+  });
+
   it("crawls topic RSS and generates draft with mocked fetcher", async () => {
     const fetcher = async (url: string): Promise<string> => {
       expect(url).toBe(topicToRssUrl("market:stocks:us"));
@@ -148,7 +200,7 @@ describe("crawler service", () => {
           articleText?: string;
         };
       }) => ({
-        sourceTitle: `AI 요약 ${input.item.title}`,
+        sourceTitle: `시장 판이 다시 읽히는 장면 ${input.item.source}`,
         bullets: [
           "원문 기반으로 다시 쓴 첫 번째 요약 문장입니다.",
           "핵심 배경과 당일 변수를 정리한 두 번째 문장입니다.",
@@ -186,7 +238,7 @@ describe("crawler service", () => {
     expect(articleFetcher).toHaveBeenCalledTimes(2);
     expect(summarizer).toHaveBeenCalledTimes(2);
     expect(summarizer.mock.calls[0]?.[0].item.articleText).toContain("원문 본문");
-    expect(draft.entries[0].sourceTitle).toContain("AI 요약");
+    expect(draft.entries[0].sourceTitle).toContain("시장 판이 다시 읽히는 장면");
     expect(draft.entries[0].bullets).toEqual([
       "원문 기반으로 다시 쓴 첫 번째 요약 문장입니다.",
       "핵심 배경과 당일 변수를 정리한 두 번째 문장입니다.",
@@ -244,7 +296,7 @@ describe("crawler service", () => {
       }
 
       return {
-        sourceTitle: `${input.item.title} 핵심 흐름 정리`,
+        sourceTitle: input.item.title === "Beta" ? "수급이 먼저 흔든 장면" : "뒤늦게 힘이 붙는 흐름",
         bullets: [
           "첫 번째 핵심 요약 문장을 충분한 길이로 작성했습니다.",
           "두 번째 핵심 요약 문장도 기사 사실 위주로 정리했습니다.",
@@ -277,9 +329,88 @@ describe("crawler service", () => {
     expect(draft.entries).toHaveLength(2);
     expect(draft.sources).toHaveLength(2);
     expect(draft.entries.map((entry) => entry.sourceTitle)).toEqual([
-      "Beta 핵심 흐름 정리",
-      "Gamma 핵심 흐름 정리"
+      "수급이 먼저 흔든 장면",
+      "뒤늦게 힘이 붙는 흐름"
     ]);
+  });
+
+  it("rejects article titles that stay too close to the original headline", async () => {
+    const summarizer = vi.fn(async (input: { item: { title: string } }) => ({
+      sourceTitle: input.item.title,
+      bullets: [
+        "첫 번째 핵심 요약 문장을 충분한 길이로 작성했습니다.",
+        "두 번째 핵심 요약 문장도 기사 사실 위주로 정리했습니다.",
+        "세 번째 핵심 요약 문장에는 남은 변수를 담았습니다."
+      ] as [string, string, string],
+      conclusion: "이 흐름이 이어지는지 조금 더 지켜봐야 합니다."
+    }));
+
+    const draft = await (crawlAndDraftTodayPost as unknown as (
+      topic: DraftTopic,
+      fetcher: (url: string) => Promise<string>,
+      nowIso: string,
+      options?: {
+        articleFetcher?: (url: string) => Promise<string | undefined>;
+        summarizer?: (input: unknown) => Promise<unknown>;
+      }
+    ) => Promise<ReturnType<typeof buildTodayDraft>>)(
+      "market:crypto:bitcoin",
+      async () => SAMPLE_RSS,
+      "2026-03-03T10:00:00.000Z",
+      {
+        articleFetcher: async () => "원문 본문",
+        summarizer: summarizer as unknown as (input: unknown) => Promise<unknown>
+      }
+    );
+
+    expect(draft.entries).toHaveLength(0);
+  });
+
+  it("prefers later different sources before repeating one source after summarization", async () => {
+    const summarizer = vi.fn(async (input: {
+      item: {
+        title: string;
+      };
+    }) => ({
+      sourceTitle:
+        input.item.title === "Major A1"
+          ? "큰손이 먼저 움직인 장면"
+          : input.item.title === "Major A2"
+            ? "비슷한 재료, 다른 온도차"
+            : input.item.title === "Major A3"
+              ? "한 템포 늦게 붙는 시선"
+              : input.item.title === "Indie B1"
+                ? "작은 매체가 짚은 빈틈"
+                : "다른 각도에서 다시 본 흐름",
+      bullets: [
+        "첫 번째 요약 문장을 충분한 길이로 작성했습니다.",
+        "두 번째 요약 문장도 기사 사실 위주로 정리했습니다.",
+        "세 번째 요약 문장에는 남은 변수를 담았습니다."
+      ] as [string, string, string],
+      conclusion: `${input.item.title} 관련 흐름을 계속 살펴볼 필요가 있습니다.`
+    }));
+
+    const draft = await (crawlAndDraftTodayPost as unknown as (
+      topic: DraftTopic,
+      fetcher: (url: string) => Promise<string>,
+      nowIso: string,
+      options?: {
+        sourceLimit?: number;
+        articleFetcher?: (url: string) => Promise<string | undefined>;
+        summarizer?: (input: unknown) => Promise<unknown>;
+      }
+    ) => Promise<ReturnType<typeof buildTodayDraft>>)(
+      "market:crypto:bitcoin",
+      async () => SAMPLE_RSS_DIVERSE,
+      "2026-03-03T10:00:00.000Z",
+      {
+        sourceLimit: 3,
+        articleFetcher: async () => "원문 본문",
+        summarizer: summarizer as unknown as (input: unknown) => Promise<unknown>
+      }
+    );
+
+    expect(draft.sources.map((item) => item.source)).toEqual(["Major News", "Indie B", "Indie C"]);
   });
 
   it("TC-UX3-CRAWL-004 uses AI title generator output for draft title", async () => {

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -696,5 +696,32 @@ describe("backend api", () => {
     expect(capturedContext?.sourceLimit).toBe(6);
 
     await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("keeps Codex connected after refresh even if older settings omit account label", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-settings-refresh-"));
+    const settingsDir = await mkdtemp(join(tmpdir(), "briefing-settings-file-"));
+    const settingsFilePath = join(settingsDir, "settings.json");
+    await writeFile(
+      settingsFilePath,
+      JSON.stringify({
+        codexConnection: {
+          model: "gpt-5",
+          connectedAt: "2026-03-11T00:00:00.000Z",
+          updatedAt: "2026-03-11T00:00:00.000Z"
+        }
+      }),
+      "utf8"
+    );
+
+    const { app } = buildApp({ archiveDir: tempArchiveDir, settingsFilePath });
+
+    const root = await request(app).get("/");
+    expect(root.status).toBe(200);
+    expect(root.text).toContain("앱 연결 상태: 연결됨");
+    expect(root.text).toContain("모델: gpt-5");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+    await rm(settingsDir, { recursive: true, force: true });
   });
 });

@@ -406,7 +406,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
             CODEX_HOME: codexHome
           }
         });
-        nextState.codexConnected = /logged in/i.test(`${stdout}\n${stderr}`);
+        const statusText = `${stdout}\n${stderr}`;
+        nextState.codexConnected = !/not logged in/i.test(statusText) && /logged in/i.test(statusText);
       } catch {
         nextState.codexConnected = false;
       }
