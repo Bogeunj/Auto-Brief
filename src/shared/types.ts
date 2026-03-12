@@ -29,6 +29,7 @@ export interface TodayDraft {
   categoryLabel: string;
   topicLabel: string;
   title: string;
+  tags?: string[];
   body: string;
   sources: CrawledNewsItem[];
   entries: {

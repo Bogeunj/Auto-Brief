@@ -152,6 +152,7 @@ describe("frontend dashboard", () => {
       categoryKey: "geopolitics",
       categoryLabel: "지정학/국제",
       topicLabel: "중동 분쟁",
+      tags: ["중동분쟁", "월드브리핑", "외교리스크"],
       body: "unused",
       createdAt: "2026-03-03T00:00:00.000Z",
       sources: [
@@ -178,6 +179,7 @@ describe("frontend dashboard", () => {
     expect(html).toContain("[2026년 3월 3일] 중동 분쟁 소식");
     expect(html).toContain("오늘의 한줄 평 : 월드 데일리 브리핑");
     expect(html).toContain("[News Example] World headline");
+    expect(html).toContain("#중동분쟁 #월드브리핑 #외교리스크");
     expect(html).toContain("요약1");
     expect(html).toContain("요약2");
     expect(html).toContain("요약3");

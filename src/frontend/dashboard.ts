@@ -281,6 +281,15 @@ const styles = `
     padding-left: 20px;
   }
 
+  .briefing-tags {
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px dashed #cfd8e6;
+    color: var(--muted);
+    line-height: 1.8;
+    word-break: break-word;
+  }
+
   .briefing-card li {
     margin-bottom: 6px;
     overflow-wrap: anywhere;
@@ -460,6 +469,10 @@ const renderTodayDraft = (state: FrontendState): string => {
         )
         .join("")}
     </section>
+    ${state.todayDraft.tags && state.todayDraft.tags.length > 0 ? `<p class="briefing-tags">${state.todayDraft.tags
+      .slice(0, 50)
+      .map((tag) => `#${escapeHtml(tag)}`)
+      .join(" ")}</p>` : ""}
   `;
 };
 

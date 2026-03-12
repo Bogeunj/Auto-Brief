@@ -249,7 +249,7 @@ const normalizeTitleTone = (value: string): string =>
     .trim();
 
 const conclusionSoundsFormulaic = (value: string): boolean =>
-  /((핵심|관전 포인트|중요한 포인트).*(보인다|입니다)|보인다|전망이다|포인트다|관전 포인트다|핵심 포인트다|중요한 포인트다|핵심으로 보인다|관건으로 보인다|분위기다|양상이다|지켜봐야 한다|지켜볼 필요가 있다|달려 있다|궁금해진다)\.$/.test(
+  /((핵심|관전 포인트|중요한 포인트).*(보인다|입니다)|보인다|전망이다|포인트다|관전 포인트다|핵심 포인트다|중요한 포인트다|핵심으로 보인다|관건으로 보인다|분위기다|양상이다|지켜봐야 한다|지켜볼 필요가 있다|달려 있다|궁금해진다|듯하다|입니다)\.$/.test(
     sanitizeSentence(value)
   );
 
@@ -262,6 +262,8 @@ const softenConclusionTone = (value: string): string =>
     .replace(/관건으로 보인다\.$/g, "여기서부터가 진짜 확인 구간입니다.")
     .replace(/지켜봐야 한다\.$/g, "한 템포 더 보고 판단할 장면입니다.")
     .replace(/달려 있다\.$/g, "생각보다 다음 숫자가 더 중요해졌습니다.")
+    .replace(/듯하다\.$/g, "쪽으로 흐름이 기울고 있습니다.")
+    .replace(/입니다\.$/g, "다.")
     .replace(/변수다\.$/g, "변수로 남아 있습니다.");
 
 const canonicalizeSource = (value: string): string =>
@@ -426,6 +428,126 @@ const defaultDraftTitle = (topic: DraftTopic, nowIso: string): string => {
   return `[${date}] ${resolved.topic.label} 데일리 브리핑`;
 };
 
+const toTagLabel = (value: string): string =>
+  value
+    .replace(/#[^\s]+/g, " ")
+    .replace(/[^0-9a-zA-Z\u3131-\u318E\uAC00-\uD7A3]+/g, " ")
+    .replace(/\s+/g, "")
+    .trim();
+
+const extractTagKeywords = (value: string): string[] => {
+  const normalized = value
+    .replace(/[^0-9a-zA-Z\u3131-\u318E\uAC00-\uD7A3]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) {
+    return [];
+  }
+
+  return normalized
+    .split(" ")
+    .map((token) => token.trim())
+    .filter((token) => token.length >= 2);
+};
+
+const TAG_STOPWORDS = new Set([
+  "직접입력",
+  "브리핑",
+  "뉴스",
+  "이슈",
+  "체크",
+  "흐름",
+  "전망",
+  "핵심",
+  "요약",
+  "정리",
+  "시장",
+  "오늘의",
+  "데일리",
+  "리포트",
+  "포인트",
+  "워치",
+  "인사이트",
+  "업데이트",
+  "한줄정리",
+  "맥락읽기",
+  "트렌드",
+  "반도체브리핑",
+  "비트코인브리핑"
+]);
+
+const isTagKeywordRelevant = (keyword: string): boolean => {
+  if (TAG_STOPWORDS.has(keyword)) {
+    return false;
+  }
+  if (/^[0-9]+$/.test(keyword)) {
+    return false;
+  }
+  if (/^(www|http|https|com|kr|net)$/i.test(keyword)) {
+    return false;
+  }
+  if (/브리핑$/.test(keyword) || /뉴스$/.test(keyword)) {
+    return false;
+  }
+  return true;
+};
+
+const buildBriefingTags = (
+  topic: DraftTopic,
+  title: string,
+  entries: DraftEntry[],
+  items: CrawledNewsItem[],
+  nowIso: string
+): string[] => {
+  const resolved = resolveTopic(topic);
+  const tagSet = new Set<string>();
+  const pushTag = (value: string): void => {
+    const label = toTagLabel(value);
+    if (label.length < 2 || label.length > 24 || !isTagKeywordRelevant(label)) {
+      return;
+    }
+    tagSet.add(label);
+  };
+
+  const contentTerms = [
+    resolved.topic.label,
+    title.replace(/^\[[^\]]+\]\s*/, ""),
+    ...entries.flatMap((entry) => [entry.sourceTitle, entry.conclusion, ...entry.bullets]),
+    ...items.flatMap((item) => [item.title, item.snippet ?? ""])
+  ];
+
+  pushTag(resolved.topic.label);
+  if (resolved.category.label !== "직접 입력") {
+    pushTag(resolved.category.label);
+    pushTag(`${resolved.category.label}${resolved.topic.label}`);
+  }
+
+  const weightedTopicTags = [
+    `${resolved.topic.label}이슈`,
+    `${resolved.topic.label}흐름`,
+    `${resolved.topic.label}전망`,
+    `${resolved.topic.label}핵심`,
+    `${resolved.topic.label}분석`,
+    `${resolved.topic.label}동향`,
+    `${resolved.topic.label}체크`,
+    `${resolved.topic.label}정리`,
+    `${resolved.topic.label}업계`,
+    `${resolved.topic.label}시장`
+  ];
+  for (const tag of weightedTopicTags) {
+    pushTag(tag);
+  }
+
+  for (const term of contentTerms) {
+    for (const keyword of extractTagKeywords(term)) {
+      pushTag(keyword);
+      pushTag(`${resolved.topic.label}${keyword}`);
+    }
+  }
+
+  return Array.from(tagSet).slice(0, 50);
+};
+
 const composeTodayDraft = (
   topic: DraftTopic,
   items: CrawledNewsItem[],
@@ -441,6 +563,7 @@ const composeTodayDraft = (
       categoryLabel: resolved.category.label,
       topicLabel: resolved.topic.label,
       title,
+      tags: buildBriefingTags(topic, title, [], [], nowIso),
       body: fallbackBody(),
       sources: [],
       entries: [],
@@ -454,6 +577,7 @@ const composeTodayDraft = (
     categoryLabel: resolved.category.label,
     topicLabel: resolved.topic.label,
     title,
+    tags: buildBriefingTags(topic, title, entries, items, nowIso),
     body: renderBody(entries),
     sources: items,
     entries,
@@ -882,12 +1006,9 @@ const summarizeWithAi = async (
       "너무 가볍거나 장난스럽게 쓰지 말고, 말장난·밈·과한 비유는 금지하되 느낌표나 물음표, 드문 이모티콘/기호는 문장 분위기에 맞으면 자연스럽게 활용한다.",
       "bullets는 서로 겹치지 않는 3개의 완결형 문장이고 각 문장은 기사 사실에 근거해야 한다.",
       "conclusion은 단정적 전망 대신 지금 더 봐야 할 대목이나 남은 변수 한 가지를 26~60자 한 문장으로 정리한다.",
-      "여러 기사 결론이 서로 비슷해 보이지 않게, 기사마다 어감과 마무리 표현을 분명히 다르게 쓴다.",
-      "'보인다', '전망이다', '포인트다', '지켜봐야 한다'처럼 판에 박힌 종결은 최대한 피하고, 기사마다 다른 말맛으로 마무리한다.",
-      "결론 문장도 너무 근엄하게만 쓰지 말고, 사람이 한 줄 코멘트를 남기듯 약간의 온기와 개성을 담는다.",
-      "결론에서도 쉼표로 앞뒤를 자르는 비슷한 문장 패턴을 반복하지 말고, 기사마다 문장 호흡과 리듬을 다르게 가져간다.",
-      "결론에서도 쉼표를 웬만하면 피하고, 접속 표현이나 어순 전환으로 자연스럽게 이어간다.",
-      "결론 문장에서도 느낌표, 물음표, 드문 이모티콘/기호를 분위기에 맞게 자연스럽게 활용하되, 모든 기사에 똑같이 반복해서 붙이지는 않는다.",
+      "각 기사들의 결론의 끝맺음은 최대한 중복되지 않게, 독자가 읽을 때 흥미롭게 하도록 쓴다.",
+      "결론마다 사람 손으로 쓴 듯한 다른 어투와 다른 리듬을 주고, 똑같은 말끝이나 비슷한 마무리 패턴이 반복되지 않게 한다.",
+      "결론 문장에서는 느낌표, 물음표, 드문 이모티콘/기호도 분위기에 맞게 자연스럽게 활용할 수 있다.",
       "반드시 JSON만 반환한다. schema: {sourceTitle:string, bullets:string[3], conclusion:string}"
     ].join(" "),
     {
