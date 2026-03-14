@@ -98,6 +98,7 @@ export interface FrontendState {
   customTopicText?: string;
   complianceTargetPostTitle?: string;
   channelLogs: string[];
+  todayBriefingId?: string;
   todayDraft?: TodayDraft;
   settings: FrontendSettingsState;
 }

@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { z, type ZodTypeAny } from "zod";
 
-import { renderDashboard } from "../frontend/dashboard.js";
+import { renderBriefingContent, renderDashboard } from "../frontend/dashboard.js";
 import type { FrontendCliToolStatus, FrontendState } from "../frontend/types.js";
 import type { DraftTopic, PostStatus, TodayDraft } from "../shared/types.js";
 import { createBriefingArchive, type PersistedBriefing } from "./services/briefingArchive.js";
@@ -839,6 +839,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       customTopicText: decodeCustomTopic(latestSelectedTopic),
       complianceTargetPostTitle,
       channelLogs,
+      todayBriefingId: latestBriefingId,
       todayDraft: latestTodayDraft,
       settings: {
         codexConnected,
@@ -880,6 +881,12 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     ...job,
     elapsedMs: (job.finishedAt ? new Date(job.finishedAt).getTime() : Date.now()) - new Date(job.startedAt).getTime()
   });
+
+  const listDraftJobs = () =>
+    [...draftJobs.values()]
+      .sort((left, right) => right.startedAt.localeCompare(left.startedAt))
+      .slice(0, 60)
+      .map(serializeDraftJob);
 
   const resolveDraftTopicInput = (body: {
     topic: string;
@@ -990,6 +997,10 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     const job = draftJobs.get(jobId);
     res.status(202).json(job ? serializeDraftJob(job) : { id: jobId });
+  }));
+
+  app.get("/api/today-draft/jobs", asyncRoute(async (_req, res) => {
+    res.json(listDraftJobs());
   }));
 
   app.get("/api/today-draft/jobs/:jobId", asyncRoute(async (req, res) => {
@@ -1437,6 +1448,22 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   app.get("/api/briefings", asyncRoute(async (_req, res) => {
     const listed = await archive.list();
     res.json(listed);
+  }));
+
+  app.get("/api/briefings/:briefingId/content", asyncRoute(async (req, res) => {
+    const briefing = await archive.read(String(req.params.briefingId));
+    if (!briefing) {
+      res.status(404).json({ code: "NOT_FOUND", message: "briefing not found" });
+      return;
+    }
+
+    res.json({
+      briefingId: briefing.id,
+      title: briefing.title,
+      topicLabel: briefing.topicLabel,
+      updatedAt: briefing.updatedAt,
+      html: renderBriefingContent(briefing.draft)
+    });
   }));
 
   app.post("/briefings/:briefingId/delete", asyncRoute(async (req, res) => {

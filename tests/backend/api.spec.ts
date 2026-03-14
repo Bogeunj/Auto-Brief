@@ -459,6 +459,121 @@ describe("backend api", () => {
     expect(status.body.percent).toBe(100);
     expect(status.body.result.title).toContain("국내 정치");
 
+    const listed = await request(app).get("/api/today-draft/jobs");
+    expect(listed.status).toBe(200);
+    expect(Array.isArray(listed.body)).toBe(true);
+    expect(listed.body.some((job: { id: string }) => job.id === start.body.id)).toBe(true);
+
+    const content = await request(app).get(`/api/briefings/${status.body.result.briefingId}/content`);
+    expect(content.status).toBe(200);
+    expect(content.body.briefingId).toBe(status.body.result.briefingId);
+    expect(content.body.topicLabel).toBe("국내 정치");
+    expect(content.body.html).toContain("오늘의 한줄 평");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("starts multiple async draft jobs in parallel and tracks them separately", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-parallel-jobs-"));
+
+    const { app } = buildApp({
+      crawlAndDraftTodayPost: async (topic, context) => {
+        context?.onProgress?.({
+          phase: "fetching_rss",
+          percent: 15,
+          message: `${topic} RSS를 읽는 중입니다.`
+        });
+        await delay(topic === "policy:korea" ? 20 : 40);
+        return {
+          topic,
+          title: topic === "policy:korea" ? "[2026-03-03] 국내 정치 데일리 브리핑" : "[2026-03-03] 비트코인 데일리 브리핑",
+          categoryKey: topic === "policy:korea" ? "policy" : "market",
+          categoryLabel: topic === "policy:korea" ? "정치/정책" : "시장/금융",
+          topicLabel: topic === "policy:korea" ? "국내 정치" : "비트코인",
+          tags: topic === "policy:korea" ? ["국내정치", "정책"] : ["비트코인", "ETF"],
+          body: "body",
+          createdAt: "2026-03-03T00:00:00.000Z",
+          sources: [],
+          entries: []
+        } satisfies TodayDraft;
+      },
+      archiveDir: tempArchiveDir
+    });
+
+    const [first, second] = await Promise.all([
+      request(app).post("/api/today-draft/jobs").send({ topic: "policy:korea" }),
+      request(app).post("/api/today-draft/jobs").send({ topic: "market:crypto:bitcoin" })
+    ]);
+
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(202);
+    expect(first.body.id).not.toBe(second.body.id);
+
+    await delay(120);
+    const listed = await request(app).get("/api/today-draft/jobs");
+    expect(listed.status).toBe(200);
+    const firstJob = listed.body.find((job: { id: string }) => job.id === first.body.id);
+    const secondJob = listed.body.find((job: { id: string }) => job.id === second.body.id);
+    expect(firstJob.topic).toBe("policy:korea");
+    expect(firstJob.status).toBe("completed");
+    expect(secondJob.topic).toBe("market:crypto:bitcoin");
+    expect(secondJob.status).toBe("completed");
+    expect(firstJob.result.briefingId).not.toBe(secondJob.result.briefingId);
+    expect(firstJob.result.postId).not.toBe(secondJob.result.postId);
+
+    const firstContent = await request(app).get(`/api/briefings/${firstJob.result.briefingId}/content`);
+    const secondContent = await request(app).get(`/api/briefings/${secondJob.result.briefingId}/content`);
+    expect(firstContent.status).toBe(200);
+    expect(secondContent.status).toBe(200);
+    expect(firstContent.body.topicLabel).toBe("국내 정치");
+    expect(secondContent.body.topicLabel).toBe("비트코인");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("keeps successful parallel jobs usable even when one sibling job fails", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-parallel-mixed-"));
+
+    const { app } = buildApp({
+      crawlAndDraftTodayPost: async (topic) => {
+        if (topic === "policy:korea") {
+          throw new Error("policy failed");
+        }
+        return {
+          topic,
+          title: "[2026-03-03] 비트코인 데일리 브리핑",
+          categoryKey: "market",
+          categoryLabel: "시장/금융",
+          topicLabel: "비트코인",
+          tags: ["비트코인", "ETF"],
+          body: "body",
+          createdAt: "2026-03-03T00:00:00.000Z",
+          sources: [],
+          entries: []
+        } satisfies TodayDraft;
+      },
+      archiveDir: tempArchiveDir
+    });
+
+    const [failedStart, successStart] = await Promise.all([
+      request(app).post("/api/today-draft/jobs").send({ topic: "policy:korea" }),
+      request(app).post("/api/today-draft/jobs").send({ topic: "market:crypto:bitcoin" })
+    ]);
+
+    expect(failedStart.status).toBe(202);
+    expect(successStart.status).toBe(202);
+
+    await delay(80);
+    const failedJob = await request(app).get(`/api/today-draft/jobs/${failedStart.body.id}`);
+    const successJob = await request(app).get(`/api/today-draft/jobs/${successStart.body.id}`);
+    expect(failedJob.body.status).toBe("failed");
+    expect(failedJob.body.error).toContain("policy failed");
+    expect(successJob.body.status).toBe("completed");
+
+    const content = await request(app).get(`/api/briefings/${successJob.body.result.briefingId}/content`);
+    expect(content.status).toBe(200);
+    expect(content.body.topicLabel).toBe("비트코인");
+
     await rm(tempArchiveDir, { recursive: true, force: true });
   });
 
@@ -921,6 +1036,90 @@ describe("backend api", () => {
       model: "gpt-4o-mini"
     });
     expect(capturedContext?.sourceLimit).toBe(6);
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("passes modelKey and sourceLimit through async draft jobs too", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-async-context-"));
+
+    let capturedContext:
+      | {
+          openAiConfig?: {
+            provider?: "codex" | "gemini";
+            apiKey?: string;
+            model: string;
+          };
+          sourceLimit?: number;
+        }
+      | undefined;
+
+    const fakeDraft: TodayDraft = {
+      topic: "market:crypto:bitcoin",
+      title: "[2026-03-03] 비트코인 데일리 브리핑",
+      categoryKey: "market",
+      categoryLabel: "시장/금융",
+      topicLabel: "비트코인",
+      tags: ["비트코인", "ETF"],
+      body: "본문",
+      createdAt: "2026-03-03T00:00:00.000Z",
+      sources: [],
+      entries: []
+    };
+
+    const { app } = buildApp({
+      archiveDir: tempArchiveDir,
+      crawlAndDraftTodayPost: async (_topic, context) => {
+        capturedContext = context;
+        return fakeDraft;
+      }
+    });
+
+    const start = await request(app)
+      .post("/api/today-draft/jobs")
+      .send({ topic: "market:crypto:bitcoin", modelKey: "codex:gpt-5.4", sourceLimit: 12 });
+
+    expect(start.status).toBe(202);
+    await delay(30);
+    expect(capturedContext?.openAiConfig).toEqual({ provider: "codex", model: "gpt-5.4" });
+    expect(capturedContext?.sourceLimit).toBe(12);
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("keeps preset and custom topics isolated across parallel async jobs", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-parallel-topic-isolation-"));
+    const capturedTopics: string[] = [];
+
+    const { app } = buildApp({
+      archiveDir: tempArchiveDir,
+      crawlAndDraftTodayPost: async (topic) => {
+        capturedTopics.push(topic);
+        return {
+          topic,
+          title: `[2026-03-03] ${topic} 브리핑`,
+          categoryKey: "custom",
+          categoryLabel: "직접 입력",
+          topicLabel: String(topic),
+          tags: [String(topic)],
+          body: "body",
+          createdAt: "2026-03-03T00:00:00.000Z",
+          sources: [],
+          entries: []
+        } satisfies TodayDraft;
+      }
+    });
+
+    const [presetJob, customJob] = await Promise.all([
+      request(app).post("/api/today-draft/jobs").send({ topic: "market:crypto:bitcoin", topicMode: "preset" }),
+      request(app).post("/api/today-draft/jobs").send({ topic: "market:crypto:bitcoin", customTopic: "반도체", topicMode: "custom" })
+    ]);
+
+    expect(presetJob.status).toBe(202);
+    expect(customJob.status).toBe(202);
+    await delay(40);
+    expect(capturedTopics).toContain("market:crypto:bitcoin");
+    expect(capturedTopics.some((topic) => String(topic).includes("반도체"))).toBe(true);
 
     await rm(tempArchiveDir, { recursive: true, force: true });
   });
