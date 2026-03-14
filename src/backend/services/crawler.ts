@@ -84,6 +84,52 @@ const parseJsonFence = <T>(raw: string): T | undefined => {
   }
 };
 
+const uniqueStrings = (values: string[]): string[] => {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    const normalized = value.replace(/\s+/g, " ").trim();
+    if (!normalized) {
+      continue;
+    }
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    result.push(normalized);
+  }
+  return result;
+};
+
+const createAsyncLimiter = (maxConcurrent: number) => {
+  let activeCount = 0;
+  const queue: Array<() => void> = [];
+
+  const next = () => {
+    activeCount -= 1;
+    const run = queue.shift();
+    if (run) {
+      run();
+    }
+  };
+
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (activeCount >= maxConcurrent) {
+      await new Promise<void>((resolve) => queue.push(resolve));
+    }
+    activeCount += 1;
+    try {
+      return await task();
+    } finally {
+      next();
+    }
+  };
+};
+
+const limitArticleFetch = createAsyncLimiter(10);
+const limitAiSummary = createAsyncLimiter(4);
+
 const decodeXml = (value: string): string =>
   value
     .replaceAll("&amp;", "&")
@@ -425,6 +471,100 @@ const buildDefaultConclusion = (item: EnrichedNewsItem, bullets: [string, string
   const seed = `${item.source}:${item.title}`.length % templates.length;
   return templates[seed];
 };
+
+const TOPIC_QUERY_VARIANTS: Partial<Record<DraftTopic, string[]>> = {
+  "market:stocks:korea": [
+    "코스피 코스닥 수급",
+    "국내 증시 코스피 코스닥 마감",
+    "코스피 코스닥 외국인 기관",
+    "국내 증시 장중 상승 하락",
+    "코스피 코스닥 공매도 프로그램매매"
+  ],
+  "market:stocks:us": [
+    "뉴욕증시 나스닥 S&P500",
+    "미국 증시 다우 나스닥 마감",
+    "뉴욕증시 연준 국채금리",
+    "미국 증시 CPI PCE 고용",
+    "나스닥 S&P500 빅테크 엔비디아"
+  ],
+  "market:fx": [
+    "달러 원 환율 외환",
+    "원 달러 환율 장중 마감",
+    "외환시장 달러원 당국",
+    "달러인덱스 미국채 환율",
+    "엔화 위안화 달러원 환율"
+  ],
+  "tech:mobility": [
+    "전기차 자율주행",
+    "모빌리티 전기차 자율주행",
+    "전기차 배터리 충전 인프라",
+    "자율주행 로보택시 ADAS",
+    "SDV 차량용 소프트웨어"
+  ],
+  "market:crypto:bitcoin": [
+    "비트코인 가격 ETF 온체인",
+    "비트코인 ETF 수급",
+    "비트코인 온체인 고래",
+    "비트코인 파생상품 옵션"
+  ],
+  "tech:ai": [
+    "생성형 AI 모델 발표",
+    "AI 모델 오픈AI 구글 메타",
+    "생성형 AI 투자 데이터센터",
+    "AI 서비스 출시 업데이트"
+  ]
+};
+
+const buildTopicRssQueries = (topic: DraftTopic): string[] => {
+  const resolved = resolveTopic(topic);
+  const curated = TOPIC_QUERY_VARIANTS[topic] ?? [];
+  const queryTokens = tokenizeKoreanText(resolved.topic.query).slice(0, 3);
+  const generic = [
+    resolved.topic.query,
+    resolved.topic.label,
+    `${resolved.topic.label} ${queryTokens.slice(0, 2).join(" ")}`,
+    `${resolved.topic.label} ${queryTokens[0] ?? ""}`.trim()
+  ];
+
+  return uniqueStrings([...curated, ...generic]).slice(0, 6);
+};
+
+export const searchQueryToRssUrl = (query: string, days = 1): string => {
+  const encoded = encodeURIComponent(`${query} when:${days}d`);
+  return `https://news.google.com/rss/search?q=${encoded}&hl=ko&gl=KR&ceid=KR:ko`;
+};
+
+export const topicToRssUrls = (topic: DraftTopic): string[] => buildTopicRssQueries(topic).map((query) => searchQueryToRssUrl(query));
+
+const topicToBackfillRssUrls = (topic: DraftTopic): string[] =>
+  buildTopicRssQueries(topic).map((query) => searchQueryToRssUrl(query, 7));
+
+const chunkItems = <T>(items: T[], size: number): T[][] => {
+  const chunks: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size));
+  }
+  return chunks;
+};
+
+const dedupeCrawledItems = (items: CrawledNewsItem[]): CrawledNewsItem[] => {
+  const seen = new Set<string>();
+  const result: CrawledNewsItem[] = [];
+
+  for (const item of items) {
+    const key = `${item.url}|${normalizeForSimilarity(item.title)}|${canonicalizeSource(item.source)}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    result.push(item);
+  }
+
+  return result;
+};
+
+const toCrawledItemKey = (item: CrawledNewsItem): string =>
+  `${item.url}|${normalizeForSimilarity(item.title)}|${canonicalizeSource(item.source)}`;
 
 const toSummaryEntry = (item: EnrichedNewsItem): DraftEntry => {
   const sourceTitle = buildDefaultSourceTitle(item);
@@ -1066,14 +1206,16 @@ const summarizeWithAi = async (
     openAiConfig
   );
 
-  if (!result?.sourceTitle || !Array.isArray(result.bullets) || !result.conclusion) {
+  if (!result || !Array.isArray(result.bullets)) {
     return undefined;
   }
 
-  const cleanedTitle = normalizeTitleTone(result.sourceTitle);
-  if (cleanedTitle.length < 8 || titleFeelsTooCloseToOriginal(cleanedTitle, input.item.title)) {
-    return undefined;
-  }
+  const fallbackTitle = buildDefaultSourceTitle(input.item);
+  const cleanedCandidateTitle = result.sourceTitle ? normalizeTitleTone(result.sourceTitle) : "";
+  const cleanedTitle =
+    cleanedCandidateTitle.length >= 8 && !titleFeelsTooCloseToOriginal(cleanedCandidateTitle, input.item.title)
+      ? cleanedCandidateTitle
+      : normalizeTitleTone(fallbackTitle);
 
   const bulletCandidate = result.bullets.slice(0, 3).map((entry) => String(entry));
   if (bulletCandidate.length < 3) {
@@ -1086,12 +1228,15 @@ const summarizeWithAi = async (
   }
 
   const fallbackConclusion = buildDefaultConclusion(input.item, [cleanedBullets[0], cleanedBullets[1], cleanedBullets[2]]);
-  const cleanedConclusion = ensureSentenceEnding(softenConclusionTone(result.conclusion));
+  const cleanedConclusion = result.conclusion ? ensureSentenceEnding(softenConclusionTone(result.conclusion)) : "";
 
   return {
     sourceTitle: cleanedTitle,
     bullets: [cleanedBullets[0], cleanedBullets[1], cleanedBullets[2]],
-    conclusion: conclusionSoundsFormulaic(cleanedConclusion) || hasHonorificEnding(cleanedConclusion) ? fallbackConclusion : cleanedConclusion
+    conclusion:
+      !cleanedConclusion || conclusionSoundsFormulaic(cleanedConclusion) || hasHonorificEnding(cleanedConclusion)
+        ? fallbackConclusion
+        : cleanedConclusion
   };
 };
 
@@ -1163,17 +1308,20 @@ const resolveEntry = async (
       return undefined;
     }
 
-    const sourceTitle = normalizeTitleTone(generated.sourceTitle);
-    const normalizedBullets = generated.bullets.map((bullet) => ensureSentenceEnding(String(bullet)));
+    const fallbackTitle = buildDefaultSourceTitle(item);
+    const sourceTitleCandidate = generated.sourceTitle ? normalizeTitleTone(generated.sourceTitle) : "";
+    const sourceTitle =
+      sourceTitleCandidate.length >= 8 && !titleFeelsTooCloseToOriginal(sourceTitleCandidate, item.title)
+        ? sourceTitleCandidate
+        : normalizeTitleTone(fallbackTitle);
+    const normalizedBullets = generated.bullets.slice(0, 3).map((bullet) => ensureSentenceEnding(String(bullet)));
     const fallbackConclusion = buildDefaultConclusion(item, [normalizedBullets[0], normalizedBullets[1], normalizedBullets[2]]);
-    const conclusion = ensureSentenceEnding(softenConclusionTone(generated.conclusion));
+    const conclusion = generated.conclusion ? ensureSentenceEnding(softenConclusionTone(generated.conclusion)) : "";
 
     if (
-      !sourceTitle ||
-      titleFeelsTooCloseToOriginal(sourceTitle, item.title) ||
       normalizedBullets.length < 3 ||
       normalizedBullets.some((bullet) => bullet.length < 12) ||
-      !conclusion
+      !sourceTitle
     ) {
       return undefined;
     }
@@ -1184,7 +1332,10 @@ const resolveEntry = async (
       sourceName: item.source,
       publishedAt: item.publishedAt,
       bullets: [normalizedBullets[0], normalizedBullets[1], normalizedBullets[2]],
-      conclusion: conclusionSoundsFormulaic(conclusion) || hasHonorificEnding(conclusion) ? fallbackConclusion : conclusion
+      conclusion:
+        !conclusion || conclusionSoundsFormulaic(conclusion) || hasHonorificEnding(conclusion)
+          ? fallbackConclusion
+          : conclusion
     };
   } catch {
     return undefined;
@@ -1223,9 +1374,7 @@ const resolveDraftTitle = async (
 };
 
 export const topicToRssUrl = (topic: DraftTopic): string => {
-  const resolved = resolveTopic(topic);
-  const encoded = encodeURIComponent(`${resolved.topic.query} when:1d`);
-  return `https://news.google.com/rss/search?q=${encoded}&hl=ko&gl=KR&ceid=KR:ko`;
+  return topicToRssUrls(topic)[0];
 };
 
 export const parseRssItems = (rssXml: string): CrawledNewsItem[] => {
@@ -1303,28 +1452,38 @@ export const crawlAndDraftTodayPost = async (
   options: CrawlDraftOptions = {}
 ): Promise<TodayDraft> => {
   const resolvedTopic = resolveTopic(topic);
+  const limitedSourceCount = Math.min(20, Math.max(1, Math.trunc(options.sourceLimit ?? 8)));
   const emitProgress = (update: CrawlProgressUpdate): void => {
     options.onProgress?.(update);
   };
-  const rssUrl = topicToRssUrl(topic);
+  const rssUrls = topicToRssUrls(topic);
   emitProgress({
     phase: "fetching_rss",
     percent: 10,
-    message: `${resolvedTopic.topic.label} 관련 RSS를 불러오는 중입니다.`
+    message: `${resolvedTopic.topic.label} 관련 RSS를 넓게 불러오는 중입니다.`
   });
-  const rssXml = await fetcher(rssUrl);
+  const rssResults = await Promise.allSettled(rssUrls.map((url) => fetcher(url)));
+  const primaryXml = rssResults
+    .filter((result): result is PromiseFulfilledResult<string> => result.status === "fulfilled")
+    .map((result) => result.value);
+  if (primaryXml.length === 0) {
+    const firstFailure = rssResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    throw new Error(firstFailure?.reason instanceof Error ? firstFailure.reason.message : "RSS request failed");
+  }
   emitProgress({
     phase: "parsing_rss",
     percent: 18,
     message: `수집한 RSS에서 기사 후보를 정리하는 중입니다.`
   });
-  const items = parseRssItems(rssXml);
+  let items = dedupeCrawledItems(primaryXml.flatMap((rssXml) => parseRssItems(rssXml))).slice(
+    0,
+    Math.max(limitedSourceCount * 6, 24)
+  );
 
   if (items.length === 0) {
     return buildTodayDraft(topic, [], nowIso, options.sourceLimit);
   }
 
-  const limitedSourceCount = Math.min(20, Math.max(1, Math.trunc(options.sourceLimit ?? 8)));
   const articleFetcher = options.articleFetcher ?? defaultArticleFetcher;
   const summarizer =
     options.summarizer ?? ((input: SummarizerInput) => defaultSummarizer(input, options.openAiConfig));
@@ -1334,80 +1493,121 @@ export const crawlAndDraftTodayPost = async (
 
   let fetchedCompleted = 0;
   let fetchedSucceeded = 0;
+  let fetchTotal = items.length;
   emitProgress({
     phase: "fetching_articles",
     percent: 24,
     message: `기사 원문을 모으는 중입니다.`,
     completed: 0,
-    total: items.length,
+    total: fetchTotal,
     succeeded: 0
   });
 
-  const enrichedItems = await Promise.all(
-    items.map(async (item): Promise<EnrichedNewsItem> => {
-      try {
-        const articleText = await articleFetcher(item.url);
-        if (articleText && articleText.trim().length > 0) {
-          fetchedSucceeded += 1;
-          return {
-            ...item,
-            articleText
-          };
-        }
-      } catch {
-      } finally {
-        if (fetchedCompleted < items.length) {
-          fetchedCompleted += 1;
-        }
-        emitProgress({
-          phase: "fetching_articles",
-          percent: 24 + Math.round((fetchedCompleted / items.length) * 24),
-          message: `기사 원문을 모으는 중입니다. (${fetchedCompleted}/${items.length})`,
-          completed: fetchedCompleted,
-          total: items.length,
-          succeeded: fetchedSucceeded
-        });
-      }
+  const enrichCandidateItems = async (candidates: CrawledNewsItem[]): Promise<EnrichedNewsItem[]> =>
+    Promise.all(
+      candidates.map((item) =>
+        limitArticleFetch(async (): Promise<EnrichedNewsItem> => {
+          try {
+            const articleText = await articleFetcher(item.url);
+            if (articleText && articleText.trim().length > 0) {
+              fetchedSucceeded += 1;
+              return {
+                ...item,
+                articleText
+              };
+            }
+          } catch {
+          } finally {
+            fetchedCompleted += 1;
+            emitProgress({
+              phase: "fetching_articles",
+              percent: 24 + Math.round((fetchedCompleted / Math.max(fetchTotal, 1)) * 24),
+              message: `기사 원문을 모으는 중입니다. (${fetchedCompleted}/${fetchTotal})`,
+              completed: fetchedCompleted,
+              total: fetchTotal,
+              succeeded: fetchedSucceeded
+            });
+          }
 
-      return item;
-    })
-  );
+          return item;
+        })
+      )
+    );
+
+  let enrichedItems = await enrichCandidateItems(items);
 
   let summarizedCompleted = 0;
   let summarizedSucceeded = 0;
+  let summarizeTotal = enrichedItems.length;
   emitProgress({
     phase: "summarizing",
     percent: 50,
     message: `AI가 기사별 브리핑을 정리하는 중입니다.`,
     completed: 0,
-    total: enrichedItems.length,
+    total: summarizeTotal,
     succeeded: 0
   });
+  const successfulEntries: Array<{ item: EnrichedNewsItem; entry: DraftEntry }> = [];
 
-  const resolvedEntries = await Promise.all(
-    enrichedItems.map(async (item) => {
-      const entry = await resolveEntry(topic, item, summarizer);
-      summarizedCompleted += 1;
-      if (entry) {
-        summarizedSucceeded += 1;
+  const summarizeCandidates = async (candidates: EnrichedNewsItem[]): Promise<void> => {
+    const batches = chunkItems(candidates, Math.max(8, Math.min(24, limitedSourceCount)));
+    for (const batch of batches) {
+      const resolvedEntries = await Promise.all(
+        batch.map((item) =>
+          limitAiSummary(async () => {
+            const entry = await resolveEntry(topic, item, summarizer);
+            summarizedCompleted += 1;
+            if (entry) {
+              summarizedSucceeded += 1;
+              successfulEntries.push({ item, entry });
+            }
+            emitProgress({
+              phase: "summarizing",
+              percent: 50 + Math.round((summarizedCompleted / Math.max(summarizeTotal, 1)) * 34),
+              message: `AI가 기사별 브리핑을 정리하는 중입니다. (${summarizedCompleted}/${summarizeTotal})`,
+              completed: summarizedCompleted,
+              total: summarizeTotal,
+              succeeded: summarizedSucceeded
+            });
+            return entry;
+          })
+        )
+      );
+      void resolvedEntries;
+      if (successfulEntries.length >= limitedSourceCount) {
+        return;
       }
+    }
+  };
+
+  await summarizeCandidates(enrichedItems);
+
+  if (successfulEntries.length < limitedSourceCount) {
+    const seenKeys = new Set(items.map((item) => toCrawledItemKey(item)));
+    const backfillResults = await Promise.allSettled(topicToBackfillRssUrls(topic).map((url) => fetcher(url)));
+    const backfillItems = dedupeCrawledItems(
+      backfillResults
+        .filter((result): result is PromiseFulfilledResult<string> => result.status === "fulfilled")
+        .flatMap((result) => parseRssItems(result.value))
+    )
+      .filter((item) => !seenKeys.has(toCrawledItemKey(item)))
+      .slice(0, Math.max(limitedSourceCount * 6, 24));
+
+    if (backfillItems.length > 0) {
+      items = [...items, ...backfillItems];
+      fetchTotal += backfillItems.length;
+      summarizeTotal += backfillItems.length;
       emitProgress({
-        phase: "summarizing",
-        percent: 50 + Math.round((summarizedCompleted / enrichedItems.length) * 34),
-        message: `AI가 기사별 브리핑을 정리하는 중입니다. (${summarizedCompleted}/${enrichedItems.length})`,
-        completed: summarizedCompleted,
-        total: enrichedItems.length,
-        succeeded: summarizedSucceeded
+        phase: "fetching_rss",
+        percent: 12,
+        message: `${resolvedTopic.topic.label} 관련 추가 기사 후보를 더 불러오는 중입니다.`
       });
-      return {
-        item,
-        entry
-      };
-    })
-  );
-  const successfulEntries = resolvedEntries.filter(
-    (resolved): resolved is { item: EnrichedNewsItem; entry: DraftEntry } => resolved.entry !== undefined
-  );
+      const enrichedBackfillItems = await enrichCandidateItems(backfillItems);
+      enrichedItems = [...enrichedItems, ...enrichedBackfillItems];
+      await summarizeCandidates(enrichedBackfillItems);
+    }
+  }
+
   emitProgress({
     phase: "selecting_entries",
     percent: 88,

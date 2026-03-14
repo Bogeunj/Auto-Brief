@@ -4,7 +4,8 @@ import {
   buildTodayDraft,
   crawlAndDraftTodayPost,
   parseRssItems,
-  topicToRssUrl
+  topicToRssUrl,
+  topicToRssUrls
 } from "../../src/backend/services/crawler.js";
 import type { DraftTopic } from "../../src/shared/types.js";
 
@@ -100,6 +101,52 @@ const SAMPLE_RSS_DIVERSE = `<?xml version="1.0" encoding="UTF-8"?>
       <description><![CDATA[Indie C1 snippet with enough detail.]]></description>
       <source url="https://indie-c.example">Indie C</source>
     </item>
+  </channel>
+</rss>`;
+
+const SAMPLE_RSS_EXTRA_US = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title><![CDATA[US Alpha]]></title>
+      <link>https://us.example/alpha</link>
+      <pubDate>Tue, 03 Mar 2026 12:00:00 GMT</pubDate>
+      <description><![CDATA[US Alpha snippet with enough detail.]]></description>
+      <source url="https://us.example">US Example</source>
+    </item>
+    <item>
+      <title><![CDATA[US Beta]]></title>
+      <link>https://us.example/beta</link>
+      <pubDate>Tue, 03 Mar 2026 12:10:00 GMT</pubDate>
+      <description><![CDATA[US Beta snippet with enough detail.]]></description>
+      <source url="https://us.example">US Example</source>
+    </item>
+    <item>
+      <title><![CDATA[US Gamma]]></title>
+      <link>https://macro.example/gamma</link>
+      <pubDate>Tue, 03 Mar 2026 12:20:00 GMT</pubDate>
+      <description><![CDATA[US Gamma snippet with enough detail.]]></description>
+      <source url="https://macro.example">Macro Example</source>
+    </item>
+  </channel>
+</rss>`;
+
+const buildSyntheticRss = (
+  items: Array<{ title: string; url: string; source: string; publishedAt: string; description: string }>
+): string => `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    ${items
+      .map(
+        (item) => `<item>
+      <title><![CDATA[${item.title}]]></title>
+      <link>${item.url}</link>
+      <pubDate>${item.publishedAt}</pubDate>
+      <description><![CDATA[${item.description}]]></description>
+      <source url="https://${item.source.toLowerCase().replace(/\s+/g, "")}.example">${item.source}</source>
+    </item>`
+      )
+      .join("\n")}
   </channel>
 </rss>`;
 
@@ -334,7 +381,120 @@ describe("crawler service", () => {
     ]);
   });
 
-  it("rejects article titles that stay too close to the original headline", async () => {
+  it("expands to additional RSS queries to better fill the requested source limit", async () => {
+    const urls = topicToRssUrls("market:stocks:us");
+    const fetcher = vi.fn(async (url: string) => {
+      if (url === urls[0]) {
+        return SAMPLE_RSS;
+      }
+      if (url === urls[1]) {
+        return SAMPLE_RSS_EXTRA_US;
+      }
+      return `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>`;
+    });
+
+    const summarizer = vi.fn(async (input: { item: { title: string } }) => ({
+      sourceTitle: `${input.item.title} 다시 보기`,
+      bullets: [
+        "첫 번째 핵심 요약 문장을 충분한 길이로 작성했습니다.",
+        "두 번째 핵심 요약 문장도 기사 사실 위주로 정리했습니다.",
+        "세 번째 핵심 요약 문장에는 후속 확인 지점을 담았습니다."
+      ] as [string, string, string],
+      conclusion: `${input.item.title} 흐름은 한 번 더 볼 만한 장면이다.`
+    }));
+
+    const draft = await (crawlAndDraftTodayPost as unknown as (
+      topic: DraftTopic,
+      fetcher: (url: string) => Promise<string>,
+      nowIso: string,
+      options?: {
+        sourceLimit?: number;
+        articleFetcher?: (url: string) => Promise<string | undefined>;
+        summarizer?: (input: unknown) => Promise<unknown>;
+      }
+    ) => Promise<ReturnType<typeof buildTodayDraft>>)(
+      "market:stocks:us",
+      fetcher,
+      "2026-03-03T10:00:00.000Z",
+      {
+        sourceLimit: 4,
+        articleFetcher: async () => "원문 본문",
+        summarizer: summarizer as unknown as (input: unknown) => Promise<unknown>
+      }
+    );
+
+    expect(fetcher).toHaveBeenCalledTimes(urls.length);
+    expect(draft.entries).toHaveLength(4);
+  });
+
+  it("uses 7-day backfill when primary summaries underfill the requested count", async () => {
+    const urls = topicToRssUrls("market:stocks:us");
+    const primaryItems = Array.from({ length: 20 }, (_, index) => ({
+      title: `Primary ${String(index + 1).padStart(2, "0")}`,
+      url: `https://primary.example/${index + 1}`,
+      source: `Primary ${index + 1}`,
+      publishedAt: `Tue, 03 Mar 2026 ${String(8 + Math.floor(index / 2)).padStart(2, "0")}:${String((index % 2) * 10).padStart(2, "0")}:00 GMT`,
+      description: `Primary ${index + 1} snippet with enough detail.`
+    }));
+    const backfillItems = Array.from({ length: 8 }, (_, index) => ({
+      title: `Backfill ${String(index + 1).padStart(2, "0")}`,
+      url: `https://backfill.example/${index + 1}`,
+      source: `Backfill ${index + 1}`,
+      publishedAt: `Mon, 02 Mar 2026 ${String(8 + Math.floor(index / 2)).padStart(2, "0")}:${String((index % 2) * 10).padStart(2, "0")}:00 GMT`,
+      description: `Backfill ${index + 1} snippet with enough detail.`
+    }));
+
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.includes("when%3A7d")) {
+        return buildSyntheticRss(backfillItems);
+      }
+      if (url === urls[0]) {
+        return buildSyntheticRss(primaryItems);
+      }
+      return `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>`;
+    });
+
+    const summarizer = vi.fn(async (input: { item: { title: string } }) => {
+      if (input.item.title.startsWith("Primary")) {
+        throw new Error("primary ai failure");
+      }
+      return {
+        sourceTitle: `${input.item.title} 다시 보기`,
+        bullets: [
+          "첫 번째 핵심 요약 문장을 충분한 길이로 작성했습니다.",
+          "두 번째 핵심 요약 문장도 기사 사실 위주로 정리했습니다.",
+          "세 번째 핵심 요약 문장에는 후속 확인 지점을 담았습니다."
+        ] as [string, string, string],
+        conclusion: `${input.item.title} 흐름은 한 번 더 볼 만한 장면이다.`
+      };
+    });
+
+    const draft = await (crawlAndDraftTodayPost as unknown as (
+      topic: DraftTopic,
+      fetcher: (url: string) => Promise<string>,
+      nowIso: string,
+      options?: {
+        sourceLimit?: number;
+        articleFetcher?: (url: string) => Promise<string | undefined>;
+        summarizer?: (input: unknown) => Promise<unknown>;
+      }
+    ) => Promise<ReturnType<typeof buildTodayDraft>>)(
+      "market:stocks:us",
+      fetcher,
+      "2026-03-03T10:00:00.000Z",
+      {
+        sourceLimit: 6,
+        articleFetcher: async () => "원문 본문",
+        summarizer: summarizer as unknown as (input: unknown) => Promise<unknown>
+      }
+    );
+
+    expect(fetcher.mock.calls.some(([url]) => String(url).includes("when%3A7d"))).toBe(true);
+    expect(draft.entries).toHaveLength(6);
+    expect(draft.entries.every((entry) => entry.sourceTitle.includes("Backfill"))).toBe(true);
+  });
+
+  it("salvages entries whose AI title stays too close to the original headline", async () => {
     const summarizer = vi.fn(async (input: { item: { title: string } }) => ({
       sourceTitle: input.item.title,
       bullets: [
@@ -363,7 +523,42 @@ describe("crawler service", () => {
       }
     );
 
-    expect(draft.entries).toHaveLength(0);
+    expect(draft.entries).toHaveLength(2);
+    expect(draft.entries[0].sourceTitle).not.toBe("Bitcoin rises 3%");
+  });
+
+  it("salvages entries whose conclusion is empty while keeping AI bullets", async () => {
+    const summarizer = vi.fn(async (input: { item: { title: string } }) => ({
+      sourceTitle: `${input.item.title} 다시 읽기`,
+      bullets: [
+        "첫 번째 핵심 요약 문장을 충분한 길이로 작성했습니다.",
+        "두 번째 핵심 요약 문장도 기사 사실 위주로 정리했습니다.",
+        "세 번째 핵심 요약 문장에는 남은 체크포인트를 담았습니다."
+      ] as [string, string, string],
+      conclusion: ""
+    }));
+
+    const draft = await (crawlAndDraftTodayPost as unknown as (
+      topic: DraftTopic,
+      fetcher: (url: string) => Promise<string>,
+      nowIso: string,
+      options?: {
+        articleFetcher?: (url: string) => Promise<string | undefined>;
+        summarizer?: (input: unknown) => Promise<unknown>;
+      }
+    ) => Promise<ReturnType<typeof buildTodayDraft>>)(
+      "market:crypto:bitcoin",
+      async () => SAMPLE_RSS,
+      "2026-03-03T10:00:00.000Z",
+      {
+        articleFetcher: async () => "원문 본문",
+        summarizer: summarizer as unknown as (input: unknown) => Promise<unknown>
+      }
+    );
+
+    expect(draft.entries).toHaveLength(2);
+    expect(draft.entries[0].bullets[0]).toContain("첫 번째 핵심 요약 문장");
+    expect(draft.entries[0].conclusion.length).toBeGreaterThan(0);
   });
 
   it("prefers later different sources before repeating one source after summarization", async () => {
