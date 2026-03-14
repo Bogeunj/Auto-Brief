@@ -1,7 +1,6 @@
 import express, { type NextFunction, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { z, type ZodTypeAny } from "zod";
@@ -59,6 +58,9 @@ const asyncRoute = (
     Promise.resolve(handler(req, res, next)).catch(next);
   };
 };
+
+const getCodexEnv = (): NodeJS.ProcessEnv =>
+  process.env.CODEX_HOME ? { ...process.env, CODEX_HOME: process.env.CODEX_HOME } : process.env;
 
 interface BuildAppOptions {
   crawlAndDraftTodayPost?: (
@@ -173,25 +175,6 @@ const topicSchema = z.string().refine((value) => isValidTopic(value), {
   message: "invalid topic"
 });
 
-const CODEX_HOME_DIR = resolve(process.cwd(), "data", "codex-home");
-
-const ensureCodexHome = async (): Promise<string> => {
-  await mkdir(CODEX_HOME_DIR, { recursive: true });
-  const configPath = resolve(CODEX_HOME_DIR, "config.toml");
-  let current = "";
-  try {
-    current = await readFile(configPath, "utf8");
-  } catch {}
-
-  if (!current.includes('cli_auth_credentials_store = "file"')) {
-    const prefix = current.trimEnd();
-    const next = `${prefix}${prefix ? "\n" : ""}cli_auth_credentials_store = "file"\n`;
-    await writeFile(configPath, next, "utf8");
-  }
-
-  return CODEX_HOME_DIR;
-};
-
 export const buildApp = (options: BuildAppOptions = {}) => {
   const app = express();
   const store = new InMemoryStore();
@@ -262,7 +245,6 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
   const startCodexLogin = async (mode: "browser" | "device"): Promise<ProviderLoginState> => {
     stopActiveProviderLogin("codex");
-    const codexHome = await ensureCodexHome();
 
     const args = ["login"];
     if (mode === "device") {
@@ -271,10 +253,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     const child = spawn("codex", args, {
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        CODEX_HOME: codexHome
-      }
+      env: getCodexEnv()
     });
     activeProviderLoginProcess.codex = child;
 
@@ -445,13 +424,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     if (nextState.codexInstalled) {
       try {
-        const codexHome = await ensureCodexHome();
         const { stdout, stderr } = await execFileAsync("codex", ["login", "status"], {
           timeout: 5000,
-          env: {
-            ...process.env,
-            CODEX_HOME: codexHome
-          }
+          env: getCodexEnv()
         });
         const statusText = `${stdout}\n${stderr}`;
         nextState.codexConnected = !/not logged in/i.test(statusText) && /logged in/i.test(statusText);
@@ -472,7 +447,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     appSettings: Awaited<ReturnType<typeof settingsStore.read>>,
     toolState: ToolProbeState
   ): ConnectedModelOption[] => {
-    const codexConnected = Boolean(appSettings.codexConnection) && toolState.codexInstalled && toolState.codexConnected;
+    const codexConnected = toolState.codexInstalled && toolState.codexConnected;
     const geminiConnected = Boolean(appSettings.geminiConnection) && toolState.geminiInstalled && toolState.geminiConnected;
     const codexModels = uniqueStrings([
       appSettings.codexConnection?.model,
@@ -702,7 +677,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const shouldForceProbe =
       forceRefresh || ["codex", "gemini", "claude"].some((provider) => Boolean(latestProviderLoginState[provider as AuthProviderKey]?.active));
     const toolState = await probeTools(shouldForceProbe);
-    const codexConnected = Boolean(appSettings.codexConnection) && toolState.codexInstalled && toolState.codexConnected;
+    const codexConnected = toolState.codexInstalled && toolState.codexConnected;
     const visibleCodexLoginState =
       codexConnected && !latestProviderLoginState.codex?.active
         ? /Successfully logged in/i.test(latestProviderLoginState.codex?.message ?? "")
@@ -1196,13 +1171,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     delete pendingProviderConfig.codex;
     delete latestProviderLoginState.codex;
     try {
-      const codexHome = await ensureCodexHome();
       await execFileAsync("codex", ["logout"], {
         timeout: 10000,
-        env: {
-          ...process.env,
-          CODEX_HOME: codexHome
-        }
+        env: getCodexEnv()
       });
     } catch {}
     await settingsStore.disconnectCodex();

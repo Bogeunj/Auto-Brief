@@ -1,32 +1,16 @@
 import type { CrawledNewsItem, DraftTopic, TodayDraft } from "../../shared/types.js";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { resolveTopic } from "./topicCatalog.js";
 
 type DraftEntry = TodayDraft["entries"][number];
 type EnrichedNewsItem = CrawledNewsItem & { articleText?: string };
 const execFileAsync = promisify(execFile);
-const CODEX_HOME_DIR = resolve(process.cwd(), "data", "codex-home");
-
-const ensureCodexHome = async (): Promise<string> => {
-  await mkdir(CODEX_HOME_DIR, { recursive: true });
-  const configPath = join(CODEX_HOME_DIR, "config.toml");
-  let current = "";
-  try {
-    current = await readFile(configPath, "utf8");
-  } catch {}
-
-  if (!current.includes('cli_auth_credentials_store = "file"')) {
-    const prefix = current.trimEnd();
-    const next = `${prefix}${prefix ? "\n" : ""}cli_auth_credentials_store = "file"\n`;
-    await writeFile(configPath, next, "utf8");
-  }
-
-  return CODEX_HOME_DIR;
-};
+const getCodexEnv = (): NodeJS.ProcessEnv =>
+  process.env.CODEX_HOME ? { ...process.env, CODEX_HOME: process.env.CODEX_HOME } : process.env;
 
 export interface SummarizerInput {
   topic: DraftTopic;
@@ -941,7 +925,6 @@ const requestCodexCliJson = async <T>(
   const outputPath = join(tempDir, "result.txt");
 
   try {
-    const codexHome = await ensureCodexHome();
     await execFileAsync(
       "codex",
       [
@@ -958,10 +941,7 @@ const requestCodexCliJson = async <T>(
       {
         timeout: 30000,
         maxBuffer: 1024 * 1024,
-        env: {
-          ...process.env,
-          CODEX_HOME: codexHome
-        }
+        env: getCodexEnv()
       }
     );
 

@@ -951,4 +951,22 @@ describe("backend api", () => {
     await rm(tempArchiveDir, { recursive: true, force: true });
     await rm(settingsDir, { recursive: true, force: true });
   });
+
+  it("keeps Codex connected after refresh even without saved codex settings when CLI session exists", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-codex-cli-session-"));
+    const settingsDir = await mkdtemp(join(tmpdir(), "briefing-codex-cli-settings-"));
+    const settingsFilePath = join(settingsDir, "settings.json");
+    await writeFile(settingsFilePath, JSON.stringify({}), "utf8");
+
+    const { app } = buildApp({ archiveDir: tempArchiveDir, settingsFilePath });
+
+    const root = await request(app).get("/");
+    expect(root.status).toBe(200);
+    expect(root.text).toContain("Codex CLI");
+    expect(root.text).toContain("앱 연결 상태: 연결됨");
+    expect(root.text).toContain("Codex CLI · gpt-5.4");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+    await rm(settingsDir, { recursive: true, force: true });
+  });
 });
