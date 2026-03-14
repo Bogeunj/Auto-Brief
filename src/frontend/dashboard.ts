@@ -397,6 +397,10 @@ const styles = `
     height: 12px;
   }
 
+  .briefing-copy-gap {
+    height: 14px;
+  }
+
   .briefing-card ul {
     margin: 0;
     padding-left: 20px;
@@ -725,6 +729,7 @@ export const renderBriefingContent = (draft?: TodayDraft): string => {
     <div class="briefing-toolbar"><button data-copy-full-briefing class="briefing-copy-button" type="button">브리핑 내용 전체 복사하기</button></div>
     <div data-briefing-copy-root>
       ${renderDraftHeading(draft.title, draft.topicLabel, draft.createdAt)}
+      <div class="briefing-copy-gap" aria-hidden="true"></div>
       <section class="briefing-grid">
         ${entries
           .map(
@@ -739,6 +744,7 @@ export const renderBriefingContent = (draft?: TodayDraft): string => {
                   <li>${escapeHtml(entry.bullets[2] ?? "요약 항목 없음")}</li>
                 </ul>
                 <p class="briefing-conclusion">결론: ${escapeHtml(entry.conclusion)}</p>
+                ${index < entries.length - 1 ? `<div class="briefing-copy-gap" aria-hidden="true"></div>` : ""}
               </article>
             `
           )
@@ -753,6 +759,15 @@ export const renderBriefingContent = (draft?: TodayDraft): string => {
 };
 
 const renderInitialBriefingWorkspace = (state: FrontendState): string => {
+  const availableBriefings = state.recentPosts.slice(0, 20).map((post) => ({
+    briefingId: post.briefingId,
+    topicLabel: post.topicLabel,
+    title: post.title,
+    updatedAt: post.updatedAt
+  }));
+  const availableBriefingsJson = JSON.stringify(availableBriefings)
+    .replace(/</g, "\\u003c")
+    .replace(/<\/script/gi, "\\u003c/script");
   const hasDraft = Boolean(state.todayDraft && state.todayBriefingId);
   return `
     <section class="briefing-results-shell">
@@ -760,6 +775,7 @@ const renderInitialBriefingWorkspace = (state: FrontendState): string => {
         <h3>생성된 브리핑 탭</h3>
         <p class="briefing-current">생성 완료된 브리핑은 탭으로 바로 열 수 있습니다.</p>
       </div>
+      <script id="briefing-available-meta" type="application/json">${availableBriefingsJson}</script>
       <div id="briefing-result-tabs" class="briefing-tabs">${hasDraft ? `<button type="button" class="briefing-tab-button is-active" data-briefing-tab="${escapeHtml(
         state.todayBriefingId ?? ""
       )}">${escapeHtml(state.todayDraft?.topicLabel ?? "현재 브리핑")}</button>` : ""}</div>
@@ -1126,6 +1142,7 @@ const scrollRestoreScript = `
       const singleFallbackTopic = document.getElementById('single-fallback-topic');
       const singleFallbackCustomTopic = document.getElementById('single-fallback-custom-topic');
       const singleFallbackTopicMode = document.getElementById('single-fallback-topic-mode');
+      const briefingAvailableMeta = document.getElementById('briefing-available-meta');
       const startTopicCrawlButton = document.getElementById('start-topic-crawl');
       const draftProgressPanel = document.getElementById('today-draft-progress');
       const draftProgressPhase = document.getElementById('draft-progress-phase');
@@ -1166,6 +1183,7 @@ const scrollRestoreScript = `
         completed: '브리핑 생성 완료',
         failed: '브리핑 생성 실패'
       };
+      const briefingWorkspaceKey = 'ops-briefing-workspace';
       const escapeHtmlClient = (value) => String(value == null ? '' : value)
         .replaceAll('&', '&amp;')
         .replaceAll('<', '&lt;')
@@ -1177,6 +1195,94 @@ const scrollRestoreScript = `
         briefingHtmlCache.set(initialBriefingId, briefingResultPanel.innerHTML);
         loadedBriefingIds.add(initialBriefingId);
       }
+
+      const availableBriefingMeta = (() => {
+        try {
+          const parsed = JSON.parse(briefingAvailableMeta?.textContent || '[]');
+          return Array.isArray(parsed) ? parsed.map((entry) => ({
+            briefingId: String(entry.briefingId || ''),
+            topicLabel: String(entry.topicLabel || entry.title || entry.briefingId || ''),
+            title: String(entry.title || ''),
+            updatedAt: String(entry.updatedAt || '')
+          })).filter((entry) => entry.briefingId) : [];
+        } catch {
+          return [];
+        }
+      })();
+      const availableBriefingMap = new Map(availableBriefingMeta.map((entry) => [entry.briefingId, entry]));
+
+      const readWorkspaceState = () => {
+        try {
+          const raw = window.sessionStorage.getItem(briefingWorkspaceKey);
+          if (!raw) {
+            return null;
+          }
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed?.openBriefingIds)
+            ? {
+                openBriefingIds: parsed.openBriefingIds.map((value) => String(value)),
+                activeBriefingId: parsed.activeBriefingId ? String(parsed.activeBriefingId) : null
+              }
+            : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const persistWorkspaceState = () => {
+        if (!briefingResultTabs) {
+          return;
+        }
+        const openBriefingIds = Array.from(briefingResultTabs.querySelectorAll('[data-briefing-tab]')).map((node) => node.getAttribute('data-briefing-tab')).filter(Boolean);
+        try {
+          window.sessionStorage.setItem(briefingWorkspaceKey, JSON.stringify({
+            openBriefingIds,
+            activeBriefingId
+          }));
+        } catch {}
+      };
+
+      const clearBriefingWorkspace = () => {
+        loadedBriefingIds.clear();
+        briefingHtmlCache.clear();
+        activeBriefingId = null;
+        if (briefingResultTabs) {
+          briefingResultTabs.innerHTML = '';
+        }
+        if (briefingResultPanel) {
+          briefingResultPanel.innerHTML = '<p class="briefing-empty">아직 생성된 오늘의 게시물 초안이 없습니다.</p>';
+        }
+        try {
+          window.sessionStorage.setItem(briefingWorkspaceKey, JSON.stringify({ openBriefingIds: [], activeBriefingId: null }));
+        } catch {}
+      };
+
+      const reconcileWorkspaceTabs = () => {
+        if (!briefingResultTabs) {
+          return;
+        }
+        const saved = readWorkspaceState();
+        if (!saved) {
+          const fallbackIds = activeBriefingId ? [activeBriefingId] : [];
+          briefingResultTabs.innerHTML = fallbackIds.map((id) => '<button type="button" class="briefing-tab-button is-active" data-briefing-tab="' + escapeHtmlClient(id) + '">' + escapeHtmlClient(availableBriefingMap.get(id)?.topicLabel || '현재 브리핑') + '</button>').join('');
+          activeBriefingId = fallbackIds[0] || null;
+          persistWorkspaceState();
+          return;
+        }
+        const finalIds = saved.openBriefingIds.filter((id) => availableBriefingMap.has(id));
+        if (finalIds.length === 0 && activeBriefingId && availableBriefingMap.has(activeBriefingId)) {
+          finalIds.push(activeBriefingId);
+        }
+        briefingResultTabs.innerHTML = finalIds.map((id) => '<button type="button" class="briefing-tab-button" data-briefing-tab="' + escapeHtmlClient(id) + '">' + escapeHtmlClient(availableBriefingMap.get(id)?.topicLabel || id) + '</button>').join('');
+        activeBriefingId = finalIds.includes(saved.activeBriefingId) ? saved.activeBriefingId : finalIds[0] || null;
+        briefingResultTabs.querySelectorAll('[data-briefing-tab]').forEach((button) => {
+          button.classList.toggle('is-active', button.getAttribute('data-briefing-tab') === activeBriefingId);
+        });
+        if (!activeBriefingId && briefingResultPanel) {
+          briefingResultPanel.innerHTML = '<p class="briefing-empty">아직 생성된 오늘의 게시물 초안이 없습니다.</p>';
+        }
+        persistWorkspaceState();
+      };
 
       const coerceBatchCount = (value) => {
         const numeric = Number(value);
@@ -1405,6 +1511,7 @@ const scrollRestoreScript = `
           button.classList.toggle('is-active', button.getAttribute('data-briefing-tab') === briefingId);
         });
         briefingResultPanel.innerHTML = briefingHtmlCache.get(briefingId);
+        persistWorkspaceState();
       };
 
       const upsertBriefingTab = (briefingId, label) => {
@@ -1419,6 +1526,7 @@ const scrollRestoreScript = `
         if (tab) {
           tab.textContent = label;
         }
+        persistWorkspaceState();
       };
 
       const fetchBriefingContent = async (briefingId, fallbackLabel) => {
@@ -1437,6 +1545,13 @@ const scrollRestoreScript = `
           activateBriefingTab(briefingId);
         }
       };
+
+      reconcileWorkspaceTabs();
+      if (activeBriefingId && !briefingHtmlCache.has(activeBriefingId)) {
+        fetchBriefingContent(activeBriefingId, briefingResultTabs?.querySelector('[data-briefing-tab="' + activeBriefingId + '"]')?.textContent || activeBriefingId)
+          .then(() => activateBriefingTab(activeBriefingId))
+          .catch(() => {});
+      }
 
       const refreshDraftProgressBoard = () => {
         const jobs = Array.from(draftJobCache.values()).sort((left, right) => String(left.startedAt).localeCompare(String(right.startedAt)));
@@ -1572,6 +1687,7 @@ const scrollRestoreScript = `
         if (startTopicCrawlButton) {
           startTopicCrawlButton.disabled = true;
         }
+        clearBriefingWorkspace();
         trackedDraftJobIds.clear();
         trackedDraftJobMeta.clear();
         draftJobCache.clear();
@@ -1663,7 +1779,17 @@ const scrollRestoreScript = `
         if (!target) {
           return;
         }
-        activateBriefingTab(target.getAttribute('data-briefing-tab'));
+        const briefingId = target.getAttribute('data-briefing-tab');
+        if (!briefingId) {
+          return;
+        }
+        if (briefingHtmlCache.has(briefingId)) {
+          activateBriefingTab(briefingId);
+          return;
+        }
+        fetchBriefingContent(briefingId, target.textContent || briefingId)
+          .then(() => activateBriefingTab(briefingId))
+          .catch(() => {});
       });
 
       batchDraftJobs?.addEventListener('click', (event) => {

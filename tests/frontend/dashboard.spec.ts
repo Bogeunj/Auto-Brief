@@ -163,6 +163,28 @@ describe("frontend dashboard", () => {
   it("renders each source briefing with 3 bullets and conclusion", () => {
     const state = createDefaultFrontendState();
     state.todayBriefingId = "bf_1";
+    state.recentPosts = [
+      {
+        id: "bf_1",
+        briefingId: "bf_1",
+        title: "[2026-03-03] 월드 데일리 브리핑",
+        topic: "world:middle-east",
+        topicLabel: "중동 분쟁",
+        categoryLabel: "지정학/국제",
+        status: "draft",
+        updatedAt: "2026-03-03T10:00:00.000Z"
+      },
+      {
+        id: "bf_2",
+        briefingId: "bf_2",
+        title: "[2026-03-03] 비트코인 데일리 브리핑",
+        topic: "market:crypto:bitcoin",
+        topicLabel: "비트코인",
+        categoryLabel: "시장/금융",
+        status: "draft",
+        updatedAt: "2026-03-03T09:00:00.000Z"
+      }
+    ];
     state.todayDraft = {
       topic: "world:middle-east",
       title: "[2026-03-03] 월드 데일리 브리핑",
@@ -199,7 +221,9 @@ describe("frontend dashboard", () => {
     expect(html).toContain("#중동분쟁 #월드브리핑 #외교리스크");
     expect(html).toContain("data-copy-full-briefing");
     expect(html).toContain("data-briefing-copy-root");
+    expect(html).toContain("briefing-available-meta");
     expect(html).toContain("data-briefing-tab=\"bf_1\"");
+    expect(html).not.toContain("data-briefing-tab=\"bf_2\"");
     expect(html).toContain("요약1");
     expect(html).toContain("요약2");
     expect(html).toContain("요약3");
@@ -207,5 +231,6 @@ describe("frontend dashboard", () => {
     expect(html).toContain("href=\"https://news.example/world\"");
     expect(html).not.toContain("생성 시각:");
     expect(html).not.toContain("News Example · 2026-03-03T00:00:00.000Z");
+    expect(html).toContain("ops-briefing-workspace");
   });
 });

@@ -753,6 +753,22 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     };
   };
 
+  const syncLatestBriefingState = (archivedBriefings: PersistedBriefing[]): void => {
+    const activeBriefing = archivedBriefings.find((briefing) => briefing.id === latestBriefingId) ?? archivedBriefings[0];
+    if (!activeBriefing) {
+      latestBriefingId = undefined;
+      latestTodayDraft = undefined;
+      latestDraftPostId = undefined;
+      latestSelectedTopic = DEFAULT_TOPIC;
+      return;
+    }
+
+    latestBriefingId = activeBriefing.id;
+    latestTodayDraft = activeBriefing.draft;
+    latestDraftPostId = activeBriefing.postId;
+    latestSelectedTopic = activeBriefing.topic;
+  };
+
   const buildFrontendState = async (): Promise<FrontendState> => {
     const archivedBriefings = await archive.list();
     const {
@@ -770,12 +786,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const modelOptions = buildModelOptions(appSettings, toolState);
     const activeModel = resolveActiveModelOption(modelOptions, appSettings.briefingPreferences?.modelKey);
 
-    if (archivedBriefings.length > 0 && !latestBriefingId) {
-      latestBriefingId = archivedBriefings[0].id;
-      latestTodayDraft = archivedBriefings[0].draft;
-      latestDraftPostId = archivedBriefings[0].postId;
-      latestSelectedTopic = archivedBriefings[0].topic;
-    }
+    syncLatestBriefingState(archivedBriefings);
 
     const currentTopicKey = String(latestSelectedTopic);
     if (!isValidTopic(currentTopicKey) && !isCustomTopic(currentTopicKey)) {
@@ -1475,20 +1486,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     await archive.remove(briefingId);
 
-    if (latestBriefingId === briefingId) {
-      const remaining = await archive.list();
-      if (remaining[0]) {
-        latestBriefingId = remaining[0].id;
-        latestTodayDraft = remaining[0].draft;
-        latestDraftPostId = remaining[0].postId;
-        latestSelectedTopic = remaining[0].topic;
-      } else {
-        latestBriefingId = undefined;
-        latestTodayDraft = undefined;
-        latestDraftPostId = undefined;
-        latestSelectedTopic = DEFAULT_TOPIC;
-      }
-    }
+    syncLatestBriefingState(await archive.list());
 
     res.redirect(303, "/#recent-drafts");
   }));

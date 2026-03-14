@@ -1168,4 +1168,48 @@ describe("backend api", () => {
     await rm(tempArchiveDir, { recursive: true, force: true });
     await rm(settingsDir, { recursive: true, force: true });
   });
+
+  it("keeps surviving briefing tabs visible after deleting one generated briefing", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-delete-tabs-"));
+
+    const { app } = buildApp({
+      archiveDir: tempArchiveDir,
+      crawlAndDraftTodayPost: async (topic) => ({
+        topic,
+        title: topic === "policy:korea" ? "[2026-03-03] 국내 정치 데일리 브리핑" : "[2026-03-03] 비트코인 데일리 브리핑",
+        categoryKey: topic === "policy:korea" ? "policy" : "market",
+        categoryLabel: topic === "policy:korea" ? "정치/정책" : "시장/금융",
+        topicLabel: topic === "policy:korea" ? "국내 정치" : "비트코인",
+        tags: topic === "policy:korea" ? ["국내정치"] : ["비트코인"],
+        body: "body",
+        createdAt: "2026-03-03T00:00:00.000Z",
+        sources: [],
+        entries: []
+      })
+    });
+
+    const first = await request(app).post("/today-draft").type("form").send({ topic: "policy:korea" });
+    const second = await request(app).post("/today-draft").type("form").send({ topic: "market:crypto:bitcoin" });
+    expect(first.status).toBe(303);
+    expect(second.status).toBe(303);
+
+    const beforeDelete = await request(app).get("/");
+    expect(beforeDelete.text).toContain('data-briefing-tab="');
+    expect(beforeDelete.text).toContain("비트코인");
+
+    const list = await request(app).get("/api/briefings");
+    expect(list.status).toBe(200);
+    expect(list.body).toHaveLength(2);
+    const deleteTarget = list.body.find((entry: { topicLabel: string }) => entry.topicLabel === "비트코인");
+    expect(deleteTarget).toBeTruthy();
+
+    const remove = await request(app).post(`/briefings/${deleteTarget.id}/delete`).type("form").send({});
+    expect(remove.status).toBe(303);
+
+    const afterDelete = await request(app).get("/");
+    expect(afterDelete.text).toContain("국내 정치");
+    expect(afterDelete.text).not.toContain(`data-briefing-tab="${deleteTarget.id}"`);
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
 });
