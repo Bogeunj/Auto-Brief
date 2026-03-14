@@ -55,12 +55,28 @@ export interface CrawlDraftOptions {
   draftTitleGenerator?: (input: DraftTitleInput) => Promise<string | undefined>;
   openAiConfig?: AiGenerationConfig;
   sourceLimit?: number;
+  onProgress?: (update: CrawlProgressUpdate) => void;
 }
 
 export interface AiGenerationConfig {
   provider?: "codex" | "gemini";
   apiKey?: string;
   model: string;
+}
+
+export interface CrawlProgressUpdate {
+  phase:
+    | "fetching_rss"
+    | "parsing_rss"
+    | "fetching_articles"
+    | "summarizing"
+    | "selecting_entries"
+    | "generating_title";
+  percent: number;
+  message: string;
+  completed?: number;
+  total?: number;
+  succeeded?: number;
 }
 
 interface OpenAiResponse {
@@ -220,6 +236,9 @@ const ensureSentenceEnding = (value: string): string => {
   return /[.!?。]$|다\.$/.test(trimmed) ? trimmed : `${trimmed}.`;
 };
 
+const hasHonorificEnding = (value: string): boolean =>
+  /(습니다|입니다|해요|인가요|일까요|군요|죠|랍니다|세요)([.!?])?$/.test(sanitizeSentence(value));
+
 const textHash = (value: string): number =>
   Array.from(value).reduce((acc, char) => (acc * 31 + char.charCodeAt(0)) >>> 0, 7);
 
@@ -230,6 +249,9 @@ const rewriteCommaDrivenSentence = (value: string, mode: "title" | "conclusion")
   }
 
   if (mode === "title") {
+    if ((cleaned.match(/,/g) ?? []).length <= 1) {
+      return cleaned.trim();
+    }
     return cleaned.replace(/\s*,\s*/g, " ").replace(/\s+/g, " ").trim();
   }
 
@@ -243,28 +265,46 @@ const rewriteCommaDrivenSentence = (value: string, mode: "title" | "conclusion")
 };
 
 const normalizeTitleTone = (value: string): string =>
-  rewriteCommaDrivenSentence(sanitizePrefix(value), "title")
-    .replace(/[!?]{2,}/g, (match) => match[0])
+  rewriteCommaDrivenSentence(toPlainSpeech(sanitizePrefix(value)), "title")
+    .replace(/[!?]{3,}/g, (match) => match.slice(0, 2))
     .replace(/\s+([!?])$/g, "$1")
     .trim();
 
 const conclusionSoundsFormulaic = (value: string): boolean =>
-  /((핵심|관전 포인트|중요한 포인트).*(보인다|입니다)|보인다|전망이다|포인트다|관전 포인트다|핵심 포인트다|중요한 포인트다|핵심으로 보인다|관건으로 보인다|분위기다|양상이다|지켜봐야 한다|지켜볼 필요가 있다|달려 있다|궁금해진다|듯하다|입니다)\.$/.test(
+  /(관전 포인트다|핵심 포인트다|중요한 포인트다|핵심으로 보인다|관건으로 보인다|지켜봐야 한다|지켜볼 필요가 있다)\.$/.test(
     sanitizeSentence(value)
   );
 
+const toPlainSpeech = (value: string): string =>
+  sanitizeSentence(value)
+    .replace(/입니다([.!?])$/g, "다$1")
+    .replace(/합니다([.!?])$/g, "한다$1")
+    .replace(/됩니다([.!?])$/g, "된다$1")
+    .replace(/해요([.!?])$/g, "한다$1")
+    .replace(/인가요\?$/g, "일까?")
+    .replace(/일까요\?$/g, "일까?")
+    .replace(/군요([.!?])$/g, "다$1")
+    .replace(/죠([.!?])$/g, "다$1")
+    .replace(/랍니다([.!?])$/g, "다$1")
+    .replace(/보입니다([.!?])$/g, "보인다$1")
+    .replace(/느껴집니다([.!?])$/g, "느껴진다$1")
+    .replace(/필요합니다([.!?])$/g, "필요하다$1")
+    .replace(/중요합니다([.!?])$/g, "중요하다$1")
+    .replace(/가능합니다([.!?])$/g, "가능하다$1")
+    .replace(/이어집니다([.!?])$/g, "이어진다$1")
+    .replace(/남습니다([.!?])$/g, "남는다$1")
+    .replace(/보겠습니다([.!?])$/g, "보겠다$1")
+    .replace(/같습니다([.!?])$/g, "같다$1");
+
 const softenConclusionTone = (value: string): string =>
-  rewriteCommaDrivenSentence(value, "conclusion")
-    .replace(/관전 포인트다\.$/g, "눈여겨볼 대목입니다.")
-    .replace(/핵심 포인트다\.$/g, "핵심적으로 봐야 할 대목입니다.")
-    .replace(/중요한 포인트다\.$/g, "중요하게 볼 부분입니다.")
-    .replace(/핵심으로 보인다\.$/g, "끝까지 체크할 대목이 남습니다.")
-    .replace(/관건으로 보인다\.$/g, "여기서부터가 진짜 확인 구간입니다.")
-    .replace(/지켜봐야 한다\.$/g, "한 템포 더 보고 판단할 장면입니다.")
-    .replace(/달려 있다\.$/g, "생각보다 다음 숫자가 더 중요해졌습니다.")
-    .replace(/듯하다\.$/g, "쪽으로 흐름이 기울고 있습니다.")
-    .replace(/입니다\.$/g, "다.")
-    .replace(/변수다\.$/g, "변수로 남아 있습니다.");
+  toPlainSpeech(rewriteCommaDrivenSentence(value, "conclusion"))
+    .replace(/관전 포인트다\.$/g, "아직 눈길이 한 번 더 갈 만한 장면이 남았다.")
+    .replace(/핵심 포인트다\.$/g, "핵심은 생각보다 여기서 더 또렷해진다.")
+    .replace(/중요한 포인트다\.$/g, "중요한 건 결국 이쪽으로 기운다.")
+    .replace(/핵심으로 보인다\.$/g, "판은 여기서 은근히 갈릴 수도 있겠다.")
+    .replace(/관건으로 보인다\.$/g, "결국 궁금증은 이 지점으로 다시 모인다.")
+    .replace(/지켜봐야 한다\.$/g, "이제는 이 장면을 꽤 재밌게 볼 차례다.")
+    .replace(/지켜볼 필요가 있다\.$/g, "이 대목은 한 번 더 보고 가는 쪽이 더 낫다.");
 
 const canonicalizeSource = (value: string): string =>
   value
@@ -361,14 +401,23 @@ const buildDefaultSourceTitle = (item: EnrichedNewsItem): string => {
   ];
   const basis = sanitizeSentence(sentencePool[0] ?? item.snippet ?? item.title);
   const headline = normalizeHeadline(item.title);
+  const headlineTokens = tokenizeKoreanText(headline).filter((token) => token.length >= 2);
+  const keyword = headlineTokens[0] ?? item.source;
+  const remixedTemplates = [
+    `${keyword} 이번엔 왜 다시 뜨거울까?`,
+    `${keyword} 얘기가 다시 커진 이유`,
+    `${keyword} 판이 여기서 또 움직인다`,
+    `${keyword} 이 장면이 은근히 재밌다!`
+  ];
+  const remixed = remixedTemplates[textHash(`${item.source}:${headline}`) % remixedTemplates.length].slice(0, 42).trim();
 
   if (!basis) {
-    return headline;
+    return remixed;
   }
 
   const candidate = basis.replace(/[.!?。]$/g, "").slice(0, 42).trim();
   if (candidate.length < 10 || titleLooksCopied(candidate, headline)) {
-    return headline;
+    return remixed;
   }
 
   return candidate;
@@ -378,16 +427,16 @@ const buildDefaultConclusion = (item: EnrichedNewsItem, bullets: [string, string
   const title = buildDefaultSourceTitle(item);
   const basis = sanitizeSentence(bullets[1] || bullets[0] || title);
   const templates = [
-    `${basis} 흐름이 실제 수급으로 이어지는지 한 번 더 확인해볼 만합니다.`,
-    `${basis} 다음 장면이 어떻게 이어지는지 조금 더 지켜볼 필요가 있습니다.`,
-    `${basis} 뒤에 붙는 시장 반응이 얼마나 따라오는지가 이번 기사에서 남은 숙제입니다.`,
-    `${basis} 이후 후속 발표와 자금 흐름을 함께 봐야 그림이 또렷해집니다.`,
-    `${basis} 여기서 한 번 더 힘이 붙을지, 아니면 숨 고르기로 돌아설지 체크할 차례입니다.`,
-    `${basis} 이 대목은 숫자 하나보다 다음 반응이 더 궁금해지는 장면입니다.`,
-    `${basis} 그래서 이번 기사에서는 숫자보다도 다음 한 수가 더 눈에 들어옵니다.`,
-    `${basis} 여기서는 결론을 서두르기보다 시장이 어떤 표정으로 답하는지 보는 편이 낫겠습니다.`,
-    `${basis} 결국 이 흐름은 말보다 다음 움직임이 더 솔직하게 보여줄 가능성이 큽니다.`,
-    `${basis} 여기서 한 가지 분명한 건 다음 업데이트가 생각보다 더 재미있어질 수 있다는 점입니다!`
+    `${basis} 다음 숫자보다 다음 반응이 더 궁금해진다.`,
+    `${basis} 여기선 결론을 서두르기보다 한 박자 더 두고 보는 편이 재밌다.`,
+    `${basis} 이 흐름이 어디까지 힘을 붙일지 꽤 흥미롭게 남는다.`,
+    `${basis} 결국 분위기를 바꿀 건 말보다 다음 움직임 쪽이다.`,
+    `${basis} 여기서부터 시장 표정이 꽤 솔직하게 드러날지도 모른다.`,
+    `${basis} 생각보다 이야기가 여기서 끝나지 않을 수도 있다...`,
+    `${basis} 이번엔 숫자보다 다음 한 수가 더 재밌어 보인다!`,
+    `${basis} 그래서 지금은 답을 단정하기보다 흐름이 어디로 튀는지 보는 쪽이 더 재밌다.`,
+    `${basis} 이제 궁금증은 자연스럽게 다음 장면으로 넘어간다.`,
+    `${basis} 이 장면 하나로 분위기가 또 바뀔 수도 있겠다?`
   ];
   const seed = `${item.source}:${item.title}`.length % templates.length;
   return templates[seed];
@@ -425,7 +474,7 @@ const renderBody = (entries: DraftEntry[]): string =>
 const defaultDraftTitle = (topic: DraftTopic, nowIso: string): string => {
   const resolved = resolveTopic(topic);
   const date = nowIso.slice(0, 10);
-  return `[${date}] ${resolved.topic.label} 데일리 브리핑`;
+  return `[${date}] ${resolved.topic.label} 오늘 뭐가 제일 뜨거웠나?`;
 };
 
 const toTagLabel = (value: string): string =>
@@ -501,6 +550,7 @@ const buildBriefingTags = (
 ): string[] => {
   const resolved = resolveTopic(topic);
   const tagSet = new Set<string>();
+  const keywordCounts = new Map<string, number>();
   const pushTag = (value: string): void => {
     const label = toTagLabel(value);
     if (label.length < 2 || label.length > 24 || !isTagKeywordRelevant(label)) {
@@ -512,14 +562,36 @@ const buildBriefingTags = (
   const contentTerms = [
     resolved.topic.label,
     title.replace(/^\[[^\]]+\]\s*/, ""),
-    ...entries.flatMap((entry) => [entry.sourceTitle, entry.conclusion, ...entry.bullets]),
-    ...items.flatMap((item) => [item.title, item.snippet ?? ""])
+    ...entries.map((entry) => entry.sourceTitle),
+    ...items.map((item) => item.title)
   ];
+
+  for (const term of contentTerms) {
+    for (const keyword of extractTagKeywords(term)) {
+      if (!isTagKeywordRelevant(keyword)) {
+        continue;
+      }
+      keywordCounts.set(keyword, (keywordCounts.get(keyword) ?? 0) + 1);
+    }
+  }
 
   pushTag(resolved.topic.label);
   if (resolved.category.label !== "직접 입력") {
     pushTag(resolved.category.label);
     pushTag(`${resolved.category.label}${resolved.topic.label}`);
+  }
+
+  for (const term of contentTerms) {
+    for (const keyword of extractTagKeywords(term)) {
+      const count = keywordCounts.get(keyword) ?? 0;
+      if (count < 2 && keyword !== resolved.topic.label) {
+        continue;
+      }
+      pushTag(keyword);
+      if (keyword !== resolved.topic.label) {
+        pushTag(`${resolved.topic.label}${keyword}`);
+      }
+    }
   }
 
   const weightedTopicTags = [
@@ -530,19 +602,12 @@ const buildBriefingTags = (
     `${resolved.topic.label}분석`,
     `${resolved.topic.label}동향`,
     `${resolved.topic.label}체크`,
-    `${resolved.topic.label}정리`,
     `${resolved.topic.label}업계`,
-    `${resolved.topic.label}시장`
+    `${resolved.topic.label}시장`,
+    `${resolved.topic.label}투자`
   ];
   for (const tag of weightedTopicTags) {
     pushTag(tag);
-  }
-
-  for (const term of contentTerms) {
-    for (const keyword of extractTagKeywords(term)) {
-      pushTag(keyword);
-      pushTag(`${resolved.topic.label}${keyword}`);
-    }
   }
 
   return Array.from(tagSet).slice(0, 50);
@@ -994,21 +1059,20 @@ const summarizeWithAi = async (
     conclusion?: string;
   }>(
     [
-      "너는 한국어 뉴스 브리핑 편집자다.",
+      "너는 한국어로 제목과 한줄 코멘트를 재미있게 다시 쓰는 사람이다.",
       "기사 원문을 직접 읽고 원문 제목을 베껴 쓰지 말고 새 제목과 3줄 요약을 작성한다.",
-      "sourceTitle은 기사 핵심을 재서술한 18~38자 한국어 제목이어야 하며, 원문 제목을 옮겨 적지 말고 한 번 정리해 붙인 듯한 표현으로 쓴다.",
-      "원문 제목의 첫 구절이나 핵심 명사 배열을 그대로 따라 쓰지 말고, 같은 단어를 써야 하더라도 관점·어순·표현을 한 번 비틀어 사람이 다시 붙인 제목처럼 쓴다.",
-      "기사 헤드라인처럼 딱딱하거나 홍보 문구처럼 쓰지 말고, 사람이 직접 브리핑하며 붙인 듯 자연스럽고 살짝 재치 있는 톤으로 쓴다.",
-      "전체적으로 너무 진지한 기사체로만 밀지 말고, 읽는 맛이 조금 살아나게 표현을 고른다.",
-      "기사마다 제목 문장 구조를 일부러 다르게 가져가고, '앞부분, 뒷부분'처럼 쉼표로 둘을 가르는 패턴을 반복하지 않는다.",
-      "제목에서는 쉼표를 웬만하면 쓰지 않는다. 숫자 구분처럼 꼭 필요한 경우가 아니면 다른 어순이나 표현으로 풀어 쓴다.",
-      "어떤 제목은 단정형, 어떤 제목은 질문형, 어떤 제목은 리듬감 있는 구절형처럼 변주를 주되 억지스럽지는 않게 쓴다.",
-      "너무 가볍거나 장난스럽게 쓰지 말고, 말장난·밈·과한 비유는 금지하되 느낌표나 물음표, 드문 이모티콘/기호는 문장 분위기에 맞으면 자연스럽게 활용한다.",
+      "sourceTitle은 대체로 18~48자 안팎의 한국어 제목이며, 원문 제목을 베끼지 말고 같은 내용을 더 살아 있고 더 읽히게 다시 붙인다.",
+      "원문 제목의 첫 구절, 핵심 명사 배열, 어순을 그대로 따라 하지 말고 같은 사실을 다른 관점과 말맛으로 다시 쓴다.",
+      "기사체 헤드라인처럼 딱딱하게 쓰기보다 사람이 읽고 직접 붙인 듯 유쾌하고 흥미롭게 쓴다.",
+      "전체적으로 너무 진지하거나 기계적인 문장을 피하고, 독자가 스크롤을 멈출 정도로 읽는 맛과 약한 의견을 실어도 좋다.",
+      "제목마다 문장 구조와 리듬을 바꿔 단조롭지 않게 쓴다. 짧게 툭 던져도 좋고 질문형, 반전형, 한 줄 감탄도 자연스러우면 괜찮다.",
+      "제목과 conclusion은 항상 비존댓말로 쓰고, 뉴스 기사 문장처럼 점잖게만 흘러가지 않게 한다.",
+      "물음표, 느낌표, 말줄임표('...'), 드문 이모티콘/기호도 어울릴 때는 자연스럽게 활용한다.",
       "bullets는 서로 겹치지 않는 3개의 완결형 문장이고 각 문장은 기사 사실에 근거해야 한다.",
-      "conclusion은 단정적 전망 대신 지금 더 봐야 할 대목이나 남은 변수 한 가지를 26~60자 한 문장으로 정리한다.",
-      "각 기사들의 결론의 끝맺음은 최대한 중복되지 않게, 독자가 읽을 때 흥미롭게 하도록 쓴다.",
-      "결론마다 사람 손으로 쓴 듯한 다른 어투와 다른 리듬을 주고, 똑같은 말끝이나 비슷한 마무리 패턴이 반복되지 않게 한다.",
-      "결론 문장에서는 느낌표, 물음표, 드문 이모티콘/기호도 분위기에 맞게 자연스럽게 활용할 수 있다.",
+      "conclusion은 대체로 24~80자 안팎의 한국어 한 문장으로, 딱딱한 해설보다 기사 끝에 붙는 짧고 재밌는 한마디처럼 쓴다.",
+      "결론은 독자가 '아 그래서 이 포인트가 남는구나' 하고 기억할 만하게 쓰고, 기사마다 말끝과 리듬이 겹치지 않게 한다.",
+      "살짝 웃음기, 긴장감, 궁금증, 의견이 느껴져도 좋다. 다만 사실을 벗어나거나 뜬금없는 과장은 하지 않는다.",
+      "결론 문장에서도 물음표, 느낌표, 말줄임표('...'), 드문 이모티콘/기호를 어울릴 때 자연스럽게 활용할 수 있다.",
       "반드시 JSON만 반환한다. schema: {sourceTitle:string, bullets:string[3], conclusion:string}"
     ].join(" "),
     {
@@ -1047,7 +1111,7 @@ const summarizeWithAi = async (
   return {
     sourceTitle: cleanedTitle,
     bullets: [cleanedBullets[0], cleanedBullets[1], cleanedBullets[2]],
-    conclusion: conclusionSoundsFormulaic(cleanedConclusion) ? fallbackConclusion : cleanedConclusion
+    conclusion: conclusionSoundsFormulaic(cleanedConclusion) || hasHonorificEnding(cleanedConclusion) ? fallbackConclusion : cleanedConclusion
   };
 };
 
@@ -1071,15 +1135,14 @@ const generateAiDraftTitle = async (
 
   const result = await requestAiJson<{ title?: string }>(
     [
-      "너는 데일리 뉴스 브리핑 제목을 만드는 편집자다.",
-      "입력 원문을 읽고 기사 제목을 그대로 복사하지 말고 오늘의 공통 흐름을 22~42자 한국어 제목으로 다시 쓴다.",
-      "신문 기사 헤드라인처럼 딱딱하게 쓰지 말고, 사람이 직접 붙인 오늘의 한줄 평처럼 자연스럽고 살짝 재치 있는 톤으로 쓴다.",
-      "전체적으로 너무 점잖기만 한 제목보다, 읽는 순간 흐름이 잡히면서도 한 끗 살아 있는 표현을 고른다.",
-      "메인 제목도 늘 같은 구조로 쓰지 말고, 쉼표로 앞뒤를 자르는 패턴이 반복되지 않게 문장 구성을 바꾼다.",
-      "메인 제목에서도 쉼표는 웬만하면 쓰지 말고, 다른 리듬과 어순으로 풀어 쓴다.",
-      "어떤 날은 짧게 툭 던지고, 어떤 날은 질문형이나 감탄형 뉘앙스를 살리되 과하지 않게 조절한다.",
-      "지나치게 가볍거나 장난스럽게 쓰지 말고, 말장난·밈·과한 비유는 피하되 느낌표나 물음표, 드문 이모티콘/기호는 문장 분위기에 맞으면 자연스럽게 활용한다.",
-      "과장 표현, 물음표형 낚시 제목, 매체명 반복을 금지한다.",
+      "너는 한국어 제목을 한 줄로 재밌게 다시 붙이는 사람이다.",
+      "입력 원문을 읽고 기사 제목을 그대로 복사하지 말고 오늘의 분위기와 흐름이 한눈에 들어오는 한국어 제목으로 다시 쓴다.",
+      "메인 제목은 너무 뉴스 제목 같거나 보고서 같지 않게, 사람이 직접 판을 보고 '오늘은 이 얘기네' 하고 툭 던지는 듯 생기 있고 재밌게 쓴다.",
+      "읽자마자 흐름이 잡히면서도 독자가 한 번 더 보게 되는 말맛을 살린다. 약한 의견이나 온도가 묻어도 괜찮다.",
+      "제목 구조는 매번 조금씩 바꾼다. 짧게 치고 나가도 좋고 질문형, 반전형, 한 줄 평 톤도 자연스러우면 괜찮다.",
+      "항상 비존댓말로 쓰고, 뉴스 기사 제목처럼 딱딱하게 굳지 않게 한다.",
+      "물음표, 느낌표, 말줄임표('...'), 드문 이모티콘/기호는 문장 분위기에 맞으면 자연스럽게 활용한다.",
+      "과한 낚시나 사실 왜곡만 피하고, 흥미와 명확함이 함께 살아 있게 쓴다.",
       "반드시 JSON만 반환한다. schema: {title:string}"
     ].join(" "),
     {
@@ -1141,7 +1204,7 @@ const resolveEntry = async (
       sourceName: item.source,
       publishedAt: item.publishedAt,
       bullets: [normalizedBullets[0], normalizedBullets[1], normalizedBullets[2]],
-      conclusion: conclusionSoundsFormulaic(conclusion) ? fallbackConclusion : conclusion
+      conclusion: conclusionSoundsFormulaic(conclusion) || hasHonorificEnding(conclusion) ? fallbackConclusion : conclusion
     };
   } catch {
     return undefined;
@@ -1259,8 +1322,22 @@ export const crawlAndDraftTodayPost = async (
   nowIso: string = new Date().toISOString(),
   options: CrawlDraftOptions = {}
 ): Promise<TodayDraft> => {
+  const resolvedTopic = resolveTopic(topic);
+  const emitProgress = (update: CrawlProgressUpdate): void => {
+    options.onProgress?.(update);
+  };
   const rssUrl = topicToRssUrl(topic);
+  emitProgress({
+    phase: "fetching_rss",
+    percent: 10,
+    message: `${resolvedTopic.topic.label} 관련 RSS를 불러오는 중입니다.`
+  });
   const rssXml = await fetcher(rssUrl);
+  emitProgress({
+    phase: "parsing_rss",
+    percent: 18,
+    message: `수집한 RSS에서 기사 후보를 정리하는 중입니다.`
+  });
   const items = parseRssItems(rssXml);
 
   if (items.length === 0) {
@@ -1275,33 +1352,90 @@ export const crawlAndDraftTodayPost = async (
     options.draftTitleGenerator ??
     ((input: DraftTitleInput) => generateAiDraftTitle(input, options.openAiConfig));
 
+  let fetchedCompleted = 0;
+  let fetchedSucceeded = 0;
+  emitProgress({
+    phase: "fetching_articles",
+    percent: 24,
+    message: `기사 원문을 모으는 중입니다.`,
+    completed: 0,
+    total: items.length,
+    succeeded: 0
+  });
+
   const enrichedItems = await Promise.all(
     items.map(async (item): Promise<EnrichedNewsItem> => {
       try {
         const articleText = await articleFetcher(item.url);
         if (articleText && articleText.trim().length > 0) {
+          fetchedSucceeded += 1;
           return {
             ...item,
             articleText
           };
         }
       } catch {
-        return item;
+      } finally {
+        if (fetchedCompleted < items.length) {
+          fetchedCompleted += 1;
+        }
+        emitProgress({
+          phase: "fetching_articles",
+          percent: 24 + Math.round((fetchedCompleted / items.length) * 24),
+          message: `기사 원문을 모으는 중입니다. (${fetchedCompleted}/${items.length})`,
+          completed: fetchedCompleted,
+          total: items.length,
+          succeeded: fetchedSucceeded
+        });
       }
 
       return item;
     })
   );
 
+  let summarizedCompleted = 0;
+  let summarizedSucceeded = 0;
+  emitProgress({
+    phase: "summarizing",
+    percent: 50,
+    message: `AI가 기사별 브리핑을 정리하는 중입니다.`,
+    completed: 0,
+    total: enrichedItems.length,
+    succeeded: 0
+  });
+
   const resolvedEntries = await Promise.all(
-    enrichedItems.map(async (item) => ({
-      item,
-      entry: await resolveEntry(topic, item, summarizer)
-    }))
+    enrichedItems.map(async (item) => {
+      const entry = await resolveEntry(topic, item, summarizer);
+      summarizedCompleted += 1;
+      if (entry) {
+        summarizedSucceeded += 1;
+      }
+      emitProgress({
+        phase: "summarizing",
+        percent: 50 + Math.round((summarizedCompleted / enrichedItems.length) * 34),
+        message: `AI가 기사별 브리핑을 정리하는 중입니다. (${summarizedCompleted}/${enrichedItems.length})`,
+        completed: summarizedCompleted,
+        total: enrichedItems.length,
+        succeeded: summarizedSucceeded
+      });
+      return {
+        item,
+        entry
+      };
+    })
   );
   const successfulEntries = resolvedEntries.filter(
     (resolved): resolved is { item: EnrichedNewsItem; entry: DraftEntry } => resolved.entry !== undefined
   );
+  emitProgress({
+    phase: "selecting_entries",
+    percent: 88,
+    message: `출처 다양성과 요약 성공 여부를 기준으로 최종 기사를 고르는 중입니다.`,
+    completed: successfulEntries.length,
+    total: limitedSourceCount,
+    succeeded: successfulEntries.length
+  });
   const selectedEntries = selectDiverseItems(
     successfulEntries,
     limitedSourceCount,
@@ -1309,6 +1443,11 @@ export const crawlAndDraftTodayPost = async (
   );
   const summarizedItems = selectedEntries.map((resolved) => resolved.item);
   const entries = selectedEntries.map((resolved) => resolved.entry);
+  emitProgress({
+    phase: "generating_title",
+    percent: 95,
+    message: `메인 브리핑 제목을 다듬는 중입니다.`
+  });
   const title = await resolveDraftTitle(topic, nowIso, summarizedItems, draftTitleGenerator);
 
   return composeTodayDraft(topic, summarizedItems, entries, nowIso, title);

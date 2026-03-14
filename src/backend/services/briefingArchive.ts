@@ -17,6 +17,14 @@ export interface PersistedBriefing {
   draft: TodayDraft;
 }
 
+const parseBriefingFile = (raw: string, fileName: string): PersistedBriefing | undefined => {
+  try {
+    return JSON.parse(raw) as PersistedBriefing;
+  } catch {
+    return undefined;
+  }
+};
+
 const ensureSafeId = (id: string): string => {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
     throw new Error("Invalid briefing id");
@@ -43,7 +51,7 @@ export const createBriefingArchive = (directoryPath: string) => {
     await ensureDir();
     try {
       const raw = await readFile(toFilePath(id), "utf8");
-      return JSON.parse(raw) as PersistedBriefing;
+      return parseBriefingFile(raw, `${ensureSafeId(id)}.json`);
     } catch {
       return undefined;
     }
@@ -59,11 +67,13 @@ export const createBriefingArchive = (directoryPath: string) => {
     const items = await Promise.all(
       jsonNames.map(async (name) => {
         const raw = await readFile(`${baseDir}/${name}`, "utf8");
-        return JSON.parse(raw) as PersistedBriefing;
+        return parseBriefingFile(raw, name);
       })
     );
 
-    return items.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    return items
+      .filter((item): item is PersistedBriefing => Boolean(item))
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   };
 
   const remove = async (id: string): Promise<void> => {

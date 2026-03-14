@@ -206,7 +206,7 @@ describe("crawler service", () => {
           "핵심 배경과 당일 변수를 정리한 두 번째 문장입니다.",
           "후속 확인 포인트를 담은 세 번째 문장입니다."
         ] as [string, string, string],
-        conclusion: "원문 기반 결론을 한 문장으로 정리했습니다."
+        conclusion: "원문 기반 결론 한 줄은 여기서 또렷하게 남는다."
       })
     );
 
@@ -244,7 +244,7 @@ describe("crawler service", () => {
       "핵심 배경과 당일 변수를 정리한 두 번째 문장입니다.",
       "후속 확인 포인트를 담은 세 번째 문장입니다."
     ]);
-    expect(draft.entries[0].conclusion).toBe("원문 기반 결론을 한 문장으로 정리했습니다.");
+    expect(draft.entries[0].conclusion).toBe("원문 기반 결론 한 줄은 여기서 또렷하게 남는다.");
   });
 
   it("TC-UX3-CRAWL-002 does not persist '핵심 이슈:' prefix in bullets", () => {

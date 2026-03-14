@@ -14,8 +14,16 @@ describe("frontend dashboard", () => {
     const html = renderDashboard(createDefaultFrontendState());
 
     expect(html).toContain("id=\"today-topic\"");
+    expect(html).toContain("id=\"today-topic-mode\"");
     expect(html).toContain("id=\"start-topic-crawl\"");
     expect(html).toContain("action=\"/today-draft\"");
+    expect(html).toContain("id=\"today-draft-progress\"");
+    expect(html).toContain("/api/today-draft/jobs");
+    expect(html).toContain("/api/settings/tool-status");
+    expect(html).toContain("draft-progress-fill");
+    expect(html).toContain("window.location.reload()");
+    expect(html).toContain("data-cli-summary=\"codex\"");
+    expect(html).toContain("navigator.clipboard.writeText");
   });
 
   it("renders briefing conditions selector for model and news count", () => {
@@ -180,6 +188,8 @@ describe("frontend dashboard", () => {
     expect(html).toContain("오늘의 한줄 평 : 월드 데일리 브리핑");
     expect(html).toContain("[News Example] World headline");
     expect(html).toContain("#중동분쟁 #월드브리핑 #외교리스크");
+    expect(html).toContain("id=\"copy-full-briefing\"");
+    expect(html).toContain("id=\"today-draft-copy-root\"");
     expect(html).toContain("요약1");
     expect(html).toContain("요약2");
     expect(html).toContain("요약3");

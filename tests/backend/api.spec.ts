@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import request from "supertest";
 import { describe, expect, it } from "vitest";
@@ -385,6 +386,232 @@ describe("backend api", () => {
     const root = await request(app).get("/");
     expect(root.status).toBe(200);
     expect(root.text).toContain("국내 정치 데일리 브리핑");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("starts async draft job and reports progress until completion", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-job-"));
+
+    const fakeDraft: TodayDraft = {
+      topic: "policy:korea",
+      title: "[2026-03-03] 국내 정치 데일리 브리핑",
+      categoryKey: "policy",
+      categoryLabel: "정치/정책",
+      topicLabel: "국내 정치",
+      tags: ["국내정치", "정책", "국회"],
+      body: "## 1. sample politics\n- bullet1\n- bullet2\n- bullet3\n결론: test",
+      createdAt: "2026-03-03T00:00:00.000Z",
+      sources: [
+        {
+          title: "sample politics",
+          url: "https://news.example/politics",
+          source: "news",
+          publishedAt: "2026-03-03T00:00:00.000Z"
+        }
+      ],
+      entries: [
+        {
+          sourceTitle: "sample politics",
+          sourceUrl: "https://news.example/politics",
+          sourceName: "news",
+          publishedAt: "2026-03-03T00:00:00.000Z",
+          bullets: ["bullet1", "bullet2", "bullet3"],
+          conclusion: "test"
+        }
+      ]
+    };
+
+    const { app } = buildApp({
+      crawlAndDraftTodayPost: async (_topic, context) => {
+        context?.onProgress?.({
+          phase: "fetching_rss",
+          percent: 12,
+          message: "RSS를 읽는 중입니다.",
+          completed: 0,
+          total: 4,
+          succeeded: 0
+        });
+        await delay(30);
+        context?.onProgress?.({
+          phase: "summarizing",
+          percent: 72,
+          message: "요약을 정리하는 중입니다.",
+          completed: 3,
+          total: 4,
+          succeeded: 2
+        });
+        await delay(30);
+        return fakeDraft;
+      },
+      archiveDir: tempArchiveDir
+    });
+
+    const start = await request(app).post("/api/today-draft/jobs").send({ topic: "policy:korea" });
+    expect(start.status).toBe(202);
+    expect(start.body.id).toBeTypeOf("string");
+    expect(start.body.status).toBe("running");
+
+    await delay(100);
+    const status = await request(app).get(`/api/today-draft/jobs/${start.body.id}`);
+    expect(status.status).toBe(200);
+    expect(status.body.status).toBe("completed");
+    expect(status.body.percent).toBe(100);
+    expect(status.body.result.title).toContain("국내 정치");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("returns live CLI status snapshot for polling", async () => {
+    const { app } = buildApp();
+
+    const response = await request(app).get("/api/settings/tool-status");
+
+    expect(response.status).toBe(200);
+    expect(Array.isArray(response.body.cliTools)).toBe(true);
+    expect(Array.isArray(response.body.providerAuthPanels)).toBe(true);
+    expect(response.body.cliTools.find((tool: { provider: string }) => tool.provider === "codex")).toBeTruthy();
+  });
+
+  it("uses preset topic for async jobs even when stale custom text exists", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-job-topic-mode-"));
+    let capturedTopic = "";
+
+    const fakeDraft: TodayDraft = {
+      topic: "market:crypto:bitcoin",
+      title: "[2026-03-03] 비트코인 데일리 브리핑",
+      categoryKey: "market",
+      categoryLabel: "시장/금융",
+      topicLabel: "비트코인",
+      tags: ["비트코인", "ETF", "수급"],
+      body: "body",
+      createdAt: "2026-03-03T00:00:00.000Z",
+      sources: [],
+      entries: []
+    };
+
+    const { app } = buildApp({
+      crawlAndDraftTodayPost: async (topic) => {
+        capturedTopic = topic;
+        return fakeDraft;
+      },
+      archiveDir: tempArchiveDir
+    });
+
+    const start = await request(app)
+      .post("/api/today-draft/jobs")
+      .send({ topic: "market:crypto:bitcoin", customTopic: "반도체", topicMode: "preset" });
+
+    expect(start.status).toBe(202);
+    await delay(30);
+    expect(capturedTopic).toBe("market:crypto:bitcoin");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("uses active custom topic for sync form submit when topicMode is custom", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-form-topic-mode-"));
+    let capturedTopic = "";
+
+    const fakeDraft: TodayDraft = {
+      topic: "custom:반도체",
+      title: "[2026-03-03] 반도체 데일리 브리핑",
+      categoryKey: "custom",
+      categoryLabel: "직접 입력",
+      topicLabel: "반도체",
+      tags: ["반도체", "AI칩", "HBM"],
+      body: "body",
+      createdAt: "2026-03-03T00:00:00.000Z",
+      sources: [],
+      entries: []
+    };
+
+    const { app } = buildApp({
+      crawlAndDraftTodayPost: async (topic) => {
+        capturedTopic = topic;
+        return fakeDraft;
+      },
+      archiveDir: tempArchiveDir
+    });
+
+    const submit = await request(app)
+      .post("/today-draft")
+      .type("form")
+      .send({ topic: "market:crypto:bitcoin", customTopic: "반도체", topicMode: "custom" });
+
+    expect(submit.status).toBe(303);
+    expect(capturedTopic).toContain("반도체");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("uses preset topic for sync form submit even when stale custom text exists", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-form-preset-mode-"));
+    let capturedTopic = "";
+
+    const fakeDraft: TodayDraft = {
+      topic: "market:crypto:bitcoin",
+      title: "[2026-03-03] 비트코인 데일리 브리핑",
+      categoryKey: "market",
+      categoryLabel: "시장/금융",
+      topicLabel: "비트코인",
+      tags: ["비트코인", "ETF", "수급"],
+      body: "body",
+      createdAt: "2026-03-03T00:00:00.000Z",
+      sources: [],
+      entries: []
+    };
+
+    const { app } = buildApp({
+      crawlAndDraftTodayPost: async (topic) => {
+        capturedTopic = topic;
+        return fakeDraft;
+      },
+      archiveDir: tempArchiveDir
+    });
+
+    const submit = await request(app)
+      .post("/today-draft")
+      .type("form")
+      .send({ topic: "market:crypto:bitcoin", customTopic: "반도체", topicMode: "preset" });
+
+    expect(submit.status).toBe(303);
+    expect(capturedTopic).toBe("market:crypto:bitcoin");
+
+    await rm(tempArchiveDir, { recursive: true, force: true });
+  });
+
+  it("uses topicMode for /api/drafts/today payloads too", async () => {
+    const tempArchiveDir = await mkdtemp(join(tmpdir(), "briefing-api-topic-mode-"));
+    let capturedTopic = "";
+
+    const fakeDraft: TodayDraft = {
+      topic: "market:crypto:bitcoin",
+      title: "[2026-03-03] 비트코인 데일리 브리핑",
+      categoryKey: "market",
+      categoryLabel: "시장/금융",
+      topicLabel: "비트코인",
+      tags: ["비트코인", "ETF", "수급"],
+      body: "body",
+      createdAt: "2026-03-03T00:00:00.000Z",
+      sources: [],
+      entries: []
+    };
+
+    const { app } = buildApp({
+      crawlAndDraftTodayPost: async (topic) => {
+        capturedTopic = topic;
+        return fakeDraft;
+      },
+      archiveDir: tempArchiveDir
+    });
+
+    const response = await request(app)
+      .post("/api/drafts/today")
+      .send({ topic: "market:crypto:bitcoin", customTopic: "반도체", topicMode: "preset" });
+
+    expect(response.status).toBe(200);
+    expect(capturedTopic).toBe("market:crypto:bitcoin");
 
     await rm(tempArchiveDir, { recursive: true, force: true });
   });

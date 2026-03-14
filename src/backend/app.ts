@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -14,7 +14,8 @@ import { buildDashboardSummary } from "./services/dashboard.js";
 import { runComplianceChecks } from "./services/compliance.js";
 import {
   crawlAndDraftTodayPost as crawlAndDraftTodayPostDefault,
-  type AiGenerationConfig
+  type AiGenerationConfig,
+  type CrawlProgressUpdate
 } from "./services/crawler.js";
 import { evaluateClaimEvidence } from "./services/evidence.js";
 import { createAppSettingsStore } from "./services/settingsStore.js";
@@ -51,16 +52,60 @@ const parseBody = <TSchema extends ZodTypeAny>(
   return parsed.data;
 };
 
+const asyncRoute = (
+  handler: (req: Request, res: Response, next: NextFunction) => Promise<void>
+) => {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    Promise.resolve(handler(req, res, next)).catch(next);
+  };
+};
+
 interface BuildAppOptions {
   crawlAndDraftTodayPost?: (
     topic: DraftTopic,
     context?: {
       openAiConfig?: AiGenerationConfig;
       sourceLimit?: number;
+      onProgress?: (update: CrawlProgressUpdate) => void;
     }
   ) => Promise<TodayDraft>;
   archiveDir?: string;
   settingsFilePath?: string;
+}
+
+type DraftJobPhase =
+  | "queued"
+  | "loading_settings"
+  | "fetching_rss"
+  | "parsing_rss"
+  | "fetching_articles"
+  | "summarizing"
+  | "selecting_entries"
+  | "generating_title"
+  | "persisting"
+  | "completed"
+  | "failed";
+
+interface DraftGenerationJob {
+  id: string;
+  status: "running" | "completed" | "failed";
+  phase: DraftJobPhase;
+  percent: number;
+  message: string;
+  startedAt: string;
+  finishedAt?: string;
+  topic: string;
+  modelKey?: string;
+  sourceLimit: number;
+  completed?: number;
+  total?: number;
+  succeeded?: number;
+  result?: {
+    title: string;
+    postId: string;
+    briefingId: string;
+  };
+  error?: string;
 }
 
 type BriefingProviderKey = "codex" | "gemini";
@@ -155,7 +200,8 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     ((topic: DraftTopic, context) =>
       crawlAndDraftTodayPostDefault(topic, undefined, undefined, {
         openAiConfig: context?.openAiConfig,
-        sourceLimit: context?.sourceLimit
+        sourceLimit: context?.sourceLimit,
+        onProgress: context?.onProgress
       }));
   const archive = createBriefingArchive(
     options.archiveDir ?? resolve(process.cwd(), "data", "briefings")
@@ -170,6 +216,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   let latestDraftPostId: string | undefined;
   let latestBriefingId: string | undefined;
   let latestSelectedTopic: DraftTopic = DEFAULT_TOPIC;
+  const draftJobs = new Map<string, DraftGenerationJob>();
   let toolProbeCache: { value: ToolProbeState; checkedAt: number } | undefined;
   const latestProviderLoginState: Partial<Record<AuthProviderKey, ProviderLoginState>> = {};
   const activeProviderLoginProcess: Partial<Record<AuthProviderKey, ChildProcess>> = {};
@@ -325,7 +372,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       };
     }
 
-    if (!forceRefresh && toolProbeCache && Date.now() - toolProbeCache.checkedAt < 30000) {
+    if (!forceRefresh && toolProbeCache && Date.now() - toolProbeCache.checkedAt < 5000) {
       return toolProbeCache.value;
     }
 
@@ -475,9 +522,15 @@ export const buildApp = (options: BuildAppOptions = {}) => {
   const generateTodayDraft = async (
     topic: DraftTopic,
     requestedModelKey?: string,
-    requestedSourceLimit?: number
+    requestedSourceLimit?: number,
+    onProgress?: (update: { phase: DraftJobPhase; percent: number; message: string; completed?: number; total?: number; succeeded?: number }) => void
   ): Promise<{ draft: TodayDraft; postId: string; briefingId: string }> => {
     const resolvedTopic = resolveTopic(topic);
+    onProgress?.({
+      phase: "loading_settings",
+      percent: 5,
+      message: `모델과 생성 조건을 불러오는 중입니다.`
+    });
     const appSettings = await settingsStore.read();
     const toolState = await probeTools();
     const modelOptions = buildModelOptions(appSettings, toolState);
@@ -508,7 +561,13 @@ export const buildApp = (options: BuildAppOptions = {}) => {
             }
           : undefined;
 
-    const crawledDraft = await crawlAndDraft(topic, { openAiConfig, sourceLimit });
+    const crawledDraft = await crawlAndDraft(topic, {
+      openAiConfig,
+      sourceLimit,
+      onProgress: (update) => {
+        onProgress?.(update);
+      }
+    });
     const draft: TodayDraft = {
       ...crawledDraft,
       topic,
@@ -531,6 +590,11 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     const briefingId = `bf_${randomUUID().replaceAll("-", "")}`;
     const nowIso = new Date().toISOString();
+    onProgress?.({
+      phase: "persisting",
+      percent: 98,
+      message: `브리핑 결과를 저장하는 중입니다.`
+    });
     const archivedBriefing: PersistedBriefing = {
       id: briefingId,
       title: draft.title,
@@ -548,6 +612,11 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     latestBriefingId = briefingId;
     latestSelectedTopic = topic;
     pushChannelLog(`브리핑 생성 완료 - 제목: ${draft.title}`);
+    onProgress?.({
+      phase: "completed",
+      percent: 100,
+      message: `브리핑 생성을 마쳤습니다.`
+    });
 
     return {
       draft,
@@ -627,13 +696,11 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     }
   ];
 
-  const buildFrontendState = async (): Promise<FrontendState> => {
-    const archivedBriefings = await archive.list();
+  const buildLiveCliStatus = async (forceRefresh = false) => {
     const appSettings = await settingsStore.read();
     const codexConnection = appSettings.codexConnection;
-    const shouldForceProbe = ["codex", "gemini", "claude"].some((provider) =>
-      Boolean(latestProviderLoginState[provider as AuthProviderKey]?.active)
-    );
+    const shouldForceProbe =
+      forceRefresh || ["codex", "gemini", "claude"].some((provider) => Boolean(latestProviderLoginState[provider as AuthProviderKey]?.active));
     const toolState = await probeTools(shouldForceProbe);
     const codexConnected = Boolean(appSettings.codexConnection) && toolState.codexInstalled && toolState.codexConnected;
     const visibleCodexLoginState =
@@ -650,11 +717,83 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         : latestProviderLoginState.codex;
     const visibleGeminiLoginState = latestProviderLoginState.gemini;
     const visibleClaudeLoginState = latestProviderLoginState.claude;
-    const modelOptions = buildModelOptions(appSettings, toolState);
-    const activeModel = resolveActiveModelOption(modelOptions, appSettings.briefingPreferences?.modelKey);
     const geminiConnected = Boolean(appSettings.geminiConnection) && toolState.geminiInstalled && toolState.geminiConnected;
     const claudeConnected = Boolean(appSettings.claudeConnection) && toolState.claudeInstalled && toolState.claudeConnected;
     const claudeModel = appSettings.claudeConnection?.model ?? toolState.claudeModel ?? CLAUDE_CANDIDATE_MODELS[0];
+    const providerAuthPanels = [
+      {
+        provider: "codex" as const,
+        title: "Codex CLI 로그인 연결",
+        description: "Codex는 로그인 완료 시 자동으로 연결됩니다. 원하는 로그인 방식만 시작하면 됩니다.",
+        connected: codexConnected,
+        model: codexConnection?.model ?? CODEX_CANDIDATE_MODELS[0],
+        loginActive: visibleCodexLoginState?.active,
+        loginMode: visibleCodexLoginState?.mode,
+        loginUrl: visibleCodexLoginState?.url,
+        deviceCode: visibleCodexLoginState?.code,
+        loginMessage: visibleCodexLoginState?.message,
+        canDisconnect: true
+      },
+      {
+        provider: "gemini" as const,
+        title: "Gemini CLI 로그인 연결",
+        description:
+          "Gemini는 Codex와 같은 패널 흐름으로 연결되며, 로그인 시작 시 현재 CLI 인증 세션을 점검하고 성공하면 자동으로 연결합니다.",
+        connected: geminiConnected,
+        model: appSettings.geminiConnection?.model ?? toolState.geminiModel ?? GEMINI_CANDIDATE_MODELS[0],
+        loginActive: visibleGeminiLoginState?.active,
+        loginMode: visibleGeminiLoginState?.mode,
+        loginUrl: visibleGeminiLoginState?.url,
+        deviceCode: visibleGeminiLoginState?.code,
+        loginMessage: visibleGeminiLoginState?.message,
+        canDisconnect: true
+      },
+      {
+        provider: "claude" as const,
+        title: "Claude Code 로그인 연결",
+        description:
+          "Claude도 같은 패널 구조를 사용합니다. 현재는 설치 여부와 인증 상태를 점검해 연결 가능 여부를 안내합니다.",
+        connected: claudeConnected,
+        model: claudeModel,
+        loginActive: visibleClaudeLoginState?.active,
+        loginMode: visibleClaudeLoginState?.mode,
+        loginUrl: visibleClaudeLoginState?.url,
+        deviceCode: visibleClaudeLoginState?.code,
+        loginMessage: visibleClaudeLoginState?.message,
+        canDisconnect: true
+      }
+    ];
+
+    return {
+      appSettings,
+      codexConnection,
+      toolState,
+      codexConnected,
+      geminiConnected,
+      claudeConnected,
+      claudeModel,
+      visibleCodexLoginState,
+      cliTools: buildCliTools(codexConnection?.model, claudeModel, toolState),
+      providerAuthPanels
+    };
+  };
+
+  const buildFrontendState = async (): Promise<FrontendState> => {
+    const archivedBriefings = await archive.list();
+    const {
+      appSettings,
+      codexConnection,
+      toolState,
+      codexConnected,
+      geminiConnected,
+      claudeConnected,
+      claudeModel,
+      visibleCodexLoginState,
+      cliTools,
+      providerAuthPanels
+    } = await buildLiveCliStatus(false);
+    const modelOptions = buildModelOptions(appSettings, toolState);
+    const activeModel = resolveActiveModelOption(modelOptions, appSettings.briefingPreferences?.modelKey);
 
     if (archivedBriefings.length > 0 && !latestBriefingId) {
       latestBriefingId = archivedBriefings[0].id;
@@ -742,67 +881,72 @@ export const buildApp = (options: BuildAppOptions = {}) => {
         activeBriefingModelKey: activeModel?.key,
         activeBriefingModelLabel: activeModel?.label,
         briefingModelOptions: modelOptions,
-        providerAuthPanels: [
-          {
-            provider: "codex",
-            title: "Codex CLI 로그인 연결",
-            description: "Codex는 로그인 완료 시 자동으로 연결됩니다. 원하는 로그인 방식만 시작하면 됩니다.",
-            connected: codexConnected,
-            model: codexConnection?.model ?? CODEX_CANDIDATE_MODELS[0],
-            loginActive: visibleCodexLoginState?.active,
-            loginMode: visibleCodexLoginState?.mode,
-            loginUrl: visibleCodexLoginState?.url,
-            deviceCode: visibleCodexLoginState?.code,
-            loginMessage: visibleCodexLoginState?.message,
-            canDisconnect: true
-          },
-          {
-            provider: "gemini",
-            title: "Gemini CLI 로그인 연결",
-            description:
-              "Gemini는 Codex와 같은 패널 흐름으로 연결되며, 로그인 시작 시 현재 CLI 인증 세션을 점검하고 성공하면 자동으로 연결합니다.",
-            connected: geminiConnected,
-            model: appSettings.geminiConnection?.model ?? toolState.geminiModel ?? GEMINI_CANDIDATE_MODELS[0],
-            loginActive: visibleGeminiLoginState?.active,
-            loginMode: visibleGeminiLoginState?.mode,
-            loginUrl: visibleGeminiLoginState?.url,
-            deviceCode: visibleGeminiLoginState?.code,
-            loginMessage: visibleGeminiLoginState?.message,
-            canDisconnect: true
-          },
-          {
-            provider: "claude",
-            title: "Claude Code 로그인 연결",
-            description:
-              "Claude도 같은 패널 구조를 사용합니다. 현재는 설치 여부와 인증 상태를 점검해 연결 가능 여부를 안내합니다.",
-            connected: claudeConnected,
-            model: claudeModel,
-            loginActive: visibleClaudeLoginState?.active,
-            loginMode: visibleClaudeLoginState?.mode,
-            loginUrl: visibleClaudeLoginState?.url,
-            deviceCode: visibleClaudeLoginState?.code,
-            loginMessage: visibleClaudeLoginState?.message,
-            canDisconnect: true
-          }
-        ],
+        providerAuthPanels,
         sourceLimit: appSettings.briefingPreferences?.sourceLimit ?? 6,
-        cliTools: buildCliTools(codexConnection?.model, claudeModel, toolState)
+        cliTools
       }
     };
   };
 
-  app.get("/", async (_req, res) => {
+  const updateDraftJob = (jobId: string, patch: Partial<DraftGenerationJob>): DraftGenerationJob | undefined => {
+    const existing = draftJobs.get(jobId);
+    if (!existing) {
+      return undefined;
+    }
+    const next: DraftGenerationJob = {
+      ...existing,
+      ...patch
+    };
+    draftJobs.set(jobId, next);
+    return next;
+  };
+
+  const serializeDraftJob = (job: DraftGenerationJob) => ({
+    ...job,
+    elapsedMs: (job.finishedAt ? new Date(job.finishedAt).getTime() : Date.now()) - new Date(job.startedAt).getTime()
+  });
+
+  const resolveDraftTopicInput = (body: {
+    topic: string;
+    customTopic?: string;
+    topicMode?: "preset" | "custom";
+  }): { topicForDraft: DraftTopic; customTopic?: string } | undefined => {
+    const customTopic = body.customTopic?.trim();
+    const wantsCustomTopic = body.topicMode === "custom" && Boolean(customTopic);
+    const resolvedTopicInput = wantsCustomTopic ? encodeCustomTopic(customTopic as string) : body.topic;
+    const parsed = topicSchema.safeParse(resolvedTopicInput);
+    if (!parsed.success && !wantsCustomTopic) {
+      return undefined;
+    }
+
+    return {
+      topicForDraft: wantsCustomTopic ? encodeCustomTopic(customTopic as string) : parsed.success ? parsed.data : DEFAULT_TOPIC,
+      customTopic: wantsCustomTopic ? customTopic : undefined
+    };
+  };
+
+  app.get("/", asyncRoute(async (_req, res) => {
     const html = renderDashboard(await buildFrontendState());
     res
       .type("html")
       .send(`<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>${html}</body></html>`);
-  });
+  }));
 
-  app.post("/today-draft", async (req, res) => {
+  app.get("/api/settings/tool-status", asyncRoute(async (_req, res) => {
+    const snapshot = await buildLiveCliStatus(false);
+    res.json({
+      cliTools: snapshot.cliTools,
+      providerAuthPanels: snapshot.providerAuthPanels,
+      checkedAt: new Date().toISOString()
+    });
+  }));
+
+  app.post("/api/today-draft/jobs", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         topic: z.string().min(1),
         customTopic: z.string().optional(),
+        topicMode: z.enum(["preset", "custom"]).optional(),
         modelKey: z.string().optional(),
         sourceLimit: z.coerce.number().int().min(1).max(20).optional()
       }),
@@ -813,21 +957,97 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       return;
     }
 
-    const resolvedTopicInput = body.customTopic?.trim()
-      ? encodeCustomTopic(body.customTopic)
-      : body.topic;
-    const parsed = topicSchema.safeParse(resolvedTopicInput);
-    const customTopic = body.customTopic?.trim();
-    if (!parsed.success && !customTopic) {
-      res.status(400).send("invalid topic");
+    const resolved = resolveDraftTopicInput(body);
+    if (!resolved) {
+      res.status(400).json({ code: "BAD_REQUEST", message: "invalid topic" });
+      return;
+    }
+    const topicForDraft = resolved.topicForDraft;
+    const jobId = `job_${randomUUID().replaceAll("-", "")}`;
+    const startedAt = new Date().toISOString();
+    const sourceLimit = Math.min(20, Math.max(1, Math.trunc(body.sourceLimit ?? 6)));
+    draftJobs.set(jobId, {
+      id: jobId,
+      status: "running",
+      phase: "queued",
+      percent: 0,
+      message: "브리핑 생성을 대기열에 올렸습니다.",
+      startedAt,
+      topic: topicForDraft,
+      modelKey: body.modelKey,
+      sourceLimit
+    });
+
+    void generateTodayDraft(topicForDraft, body.modelKey, body.sourceLimit, (update) => {
+      updateDraftJob(jobId, {
+        phase: update.phase,
+        percent: update.percent,
+        message: update.message,
+        completed: update.completed,
+        total: update.total,
+        succeeded: update.succeeded
+      });
+    })
+      .then((result) => {
+        updateDraftJob(jobId, {
+          status: "completed",
+          phase: "completed",
+          percent: 100,
+          message: "브리핑 생성을 마쳤습니다.",
+          finishedAt: new Date().toISOString(),
+          result: {
+            title: result.draft.title,
+            postId: result.postId,
+            briefingId: result.briefingId
+          }
+        });
+      })
+      .catch((error) => {
+        updateDraftJob(jobId, {
+          status: "failed",
+          phase: "failed",
+          percent: 100,
+          message: "브리핑 생성에 실패했습니다.",
+          finishedAt: new Date().toISOString(),
+          error: (error as Error).message
+        });
+      });
+
+    const job = draftJobs.get(jobId);
+    res.status(202).json(job ? serializeDraftJob(job) : { id: jobId });
+  }));
+
+  app.get("/api/today-draft/jobs/:jobId", asyncRoute(async (req, res) => {
+    const job = draftJobs.get(String(req.params.jobId));
+    if (!job) {
+      res.status(404).json({ code: "NOT_FOUND", message: "draft job not found" });
+      return;
+    }
+    res.json(serializeDraftJob(job));
+  }));
+
+  app.post("/today-draft", asyncRoute(async (req, res) => {
+    const body = parseBody(
+      z.object({
+        topic: z.string().min(1),
+        customTopic: z.string().optional(),
+        topicMode: z.enum(["preset", "custom"]).optional(),
+        modelKey: z.string().optional(),
+        sourceLimit: z.coerce.number().int().min(1).max(20).optional()
+      }),
+      req,
+      res
+    );
+    if (!body) {
       return;
     }
 
-    const topicForDraft = customTopic
-      ? encodeCustomTopic(customTopic)
-      : parsed.success
-        ? parsed.data
-        : DEFAULT_TOPIC;
+    const resolved = resolveDraftTopicInput(body);
+    if (!resolved) {
+      res.status(400).send("invalid topic");
+      return;
+    }
+    const topicForDraft = resolved.topicForDraft;
 
     try {
       await generateTodayDraft(topicForDraft, body.modelKey, body.sourceLimit);
@@ -835,9 +1055,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     } catch (error) {
       res.status(502).send((error as Error).message);
     }
-  });
+  }));
 
-  app.post("/compliance/run-latest", async (_req, res) => {
+  app.post("/compliance/run-latest", asyncRoute(async (_req, res) => {
     if (!latestDraftPostId) {
       res.redirect(303, "/#compliance-panel");
       return;
@@ -860,7 +1080,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     await syncBriefingStatusByPostId(post.id, nextStatus);
 
     res.redirect(303, "/#compliance-panel");
-  });
+  }));
 
   const setProviderLoginState = (provider: AuthProviderKey, state: Omit<ProviderLoginState, "provider">): void => {
     latestProviderLoginState[provider] = {
@@ -887,7 +1107,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     return true;
   };
 
-  app.post("/settings/codex/connect", async (req, res) => {
+  app.post("/settings/codex/connect", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         accountLabel: z.string().trim().optional(),
@@ -914,9 +1134,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     pushChannelLog(`Codex CLI 연결 저장 - 모델: ${body.model}`);
 
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/codex/login/start", async (req, res) => {
+  app.post("/settings/codex/login/start", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         mode: z.enum(["browser", "device"]).default("device"),
@@ -955,9 +1175,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     );
     await probeTools(true);
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/codex/login/cancel", async (_req, res) => {
+  app.post("/settings/codex/login/cancel", asyncRoute(async (_req, res) => {
     stopActiveProviderLogin("codex");
     delete pendingProviderConfig.codex;
     if (latestProviderLoginState.codex) {
@@ -969,9 +1189,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     }
     pushChannelLog("Codex CLI 로그인 대기를 취소했습니다.");
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/codex/disconnect", async (_req, res) => {
+  app.post("/settings/codex/disconnect", asyncRoute(async (_req, res) => {
     stopActiveProviderLogin("codex");
     delete pendingProviderConfig.codex;
     delete latestProviderLoginState.codex;
@@ -989,9 +1209,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     await probeTools(true);
     pushChannelLog("Codex CLI 연결 해제 요청 처리");
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/gemini/connect", async (req, res) => {
+  app.post("/settings/gemini/connect", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         model: z.string().min(1)
@@ -1017,9 +1237,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     });
     pushChannelLog(`Gemini CLI 연결 저장 - 모델: ${body.model}`);
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/gemini/login/start", async (req, res) => {
+  app.post("/settings/gemini/login/start", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         mode: z.enum(["browser", "device"]).default("browser"),
@@ -1067,9 +1287,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
 
     await probeTools(true);
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/gemini/login/cancel", async (_req, res) => {
+  app.post("/settings/gemini/login/cancel", asyncRoute(async (_req, res) => {
     stopActiveProviderLogin("gemini");
     delete pendingProviderConfig.gemini;
     setProviderLoginState("gemini", {
@@ -1080,16 +1300,16 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     });
     pushChannelLog("Gemini CLI 로그인 확인 대기를 취소했습니다.");
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/gemini/disconnect", async (_req, res) => {
+  app.post("/settings/gemini/disconnect", asyncRoute(async (_req, res) => {
     await settingsStore.disconnectGemini();
     delete latestProviderLoginState.gemini;
     pushChannelLog("Gemini CLI 연결 해제 - 앱에서 Gemini 선택을 제거했습니다.");
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/claude/login/start", async (req, res) => {
+  app.post("/settings/claude/login/start", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         mode: z.enum(["browser", "device"]).default("browser"),
@@ -1142,9 +1362,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     }
 
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/claude/login/cancel", async (_req, res) => {
+  app.post("/settings/claude/login/cancel", asyncRoute(async (_req, res) => {
     stopActiveProviderLogin("claude");
     delete pendingProviderConfig.claude;
     setProviderLoginState("claude", {
@@ -1155,21 +1375,21 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     });
     pushChannelLog("Claude Code 로그인 확인 대기를 취소했습니다.");
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/claude/disconnect", async (_req, res) => {
+  app.post("/settings/claude/disconnect", asyncRoute(async (_req, res) => {
     await settingsStore.disconnectClaude();
     delete latestProviderLoginState.claude;
     pushChannelLog("Claude Code 연결 해제 - 앱에서 Claude 선택을 제거했습니다.");
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/tools/refresh", async (_req, res) => {
+  app.post("/settings/tools/refresh", asyncRoute(async (_req, res) => {
     await probeTools(true);
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/settings/briefing-preferences", async (req, res) => {
+  app.post("/settings/briefing-preferences", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         modelKey: z.string().optional(),
@@ -1194,9 +1414,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     });
 
     res.redirect(303, "/#today-draft-generator");
-  });
+  }));
 
-  app.post("/settings/ui", async (req, res) => {
+  app.post("/settings/ui", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         themeMode: z.enum(["light", "dark"])
@@ -1211,13 +1431,14 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     await settingsStore.updateUiPreferences({ themeMode: body.themeMode });
     pushChannelLog(`일반 설정 변경 - 테마: ${body.themeMode === "dark" ? "다크모드" : "일반 모드"}`);
     res.redirect(303, "/#settings-panel");
-  });
+  }));
 
-  app.post("/api/drafts/today", async (req, res) => {
+  app.post("/api/drafts/today", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         topic: z.string().min(1),
         customTopic: z.string().optional(),
+        topicMode: z.enum(["preset", "custom"]).optional(),
         modelKey: z.string().optional(),
         sourceLimit: z.coerce.number().int().min(1).max(20).optional()
       }),
@@ -1228,28 +1449,27 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       return;
     }
 
-    const customTopic = body.customTopic?.trim();
-    const resolvedTopicInput = customTopic ? encodeCustomTopic(customTopic) : body.topic;
-    if (!isValidTopic(resolvedTopicInput) && !customTopic) {
+    const resolved = resolveDraftTopicInput(body);
+    if (!resolved) {
       res.status(400).json({ code: "INVALID_TOPIC", message: "invalid topic" });
       return;
     }
 
     try {
-      const generated = await generateTodayDraft(resolvedTopicInput, body.modelKey, body.sourceLimit);
+      const generated = await generateTodayDraft(resolved.topicForDraft, body.modelKey, body.sourceLimit);
       res.json({ ...generated.draft, postId: generated.postId, briefingId: generated.briefingId });
     } catch (error) {
       res.status(502).json({ code: "CRAWL_FAILED", message: (error as Error).message });
     }
-  });
+  }));
 
-  app.get("/api/briefings", async (_req, res) => {
+  app.get("/api/briefings", asyncRoute(async (_req, res) => {
     const listed = await archive.list();
     res.json(listed);
-  });
+  }));
 
-  app.post("/briefings/:briefingId/delete", async (req, res) => {
-    const briefingId = req.params.briefingId;
+  app.post("/briefings/:briefingId/delete", asyncRoute(async (req, res) => {
+    const briefingId = String(req.params.briefingId);
     const existing = await archive.read(briefingId);
     if (existing?.postId) {
       store.deletePost(existing.postId);
@@ -1273,7 +1493,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     }
 
     res.redirect(303, "/#recent-drafts");
-  });
+  }));
 
   app.post("/api/sources", (req, res) => {
     const body = parseBody(
@@ -1438,7 +1658,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     }
   });
 
-  app.post("/api/posts/:postId/schedule", async (req, res) => {
+  app.post("/api/posts/:postId/schedule", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         timezone: z.string().min(1),
@@ -1454,16 +1674,16 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     }
 
     try {
-      const post = store.setPostSchedule(req.params.postId, body);
+      const post = store.setPostSchedule(String(req.params.postId), body);
       await syncBriefingStatusByPostId(post.id, post.status);
       res.json(post);
     } catch (error) {
       res.status(404).json({ code: "NOT_FOUND", message: (error as Error).message });
     }
-  });
+  }));
 
-  app.post("/api/posts/:postId/publish", async (req, res) => {
-    const post = store.getPost(req.params.postId);
+  app.post("/api/posts/:postId/publish", asyncRoute(async (req, res) => {
+    const post = store.getPost(String(req.params.postId));
     if (!post) {
       res.status(404).json({ code: "NOT_FOUND", message: "Post not found" });
       return;
@@ -1510,9 +1730,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     const published = store.updatePost(post.id, { status: "published" });
     await syncBriefingStatusByPostId(post.id, published.status);
     res.json(published);
-  });
+  }));
 
-  app.post("/api/posts/:postId/takedown", async (req, res) => {
+  app.post("/api/posts/:postId/takedown", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         reason: z.string().min(1)
@@ -1524,7 +1744,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       return;
     }
 
-    const post = store.getPost(req.params.postId);
+    const post = store.getPost(String(req.params.postId));
     if (!post) {
       res.status(404).json({ code: "NOT_FOUND", message: "Post not found" });
       return;
@@ -1534,9 +1754,9 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     store.updatePost(post.id, { status: "blocked" });
     await syncBriefingStatusByPostId(post.id, "blocked");
     res.status(201).json(takedown);
-  });
+  }));
 
-  app.patch("/api/takedowns/:takedownId/state", async (req, res) => {
+  app.patch("/api/takedowns/:takedownId/state", asyncRoute(async (req, res) => {
     const body = parseBody(
       z.object({
         state: z.enum(["requested", "in_review", "approved", "rejected", "removed"])
@@ -1548,7 +1768,7 @@ export const buildApp = (options: BuildAppOptions = {}) => {
       return;
     }
 
-    const takedown = store.getTakedown(req.params.takedownId);
+    const takedown = store.getTakedown(String(req.params.takedownId));
     if (!takedown) {
       res.status(404).json({ code: "NOT_FOUND", message: "Takedown not found" });
       return;
@@ -1569,6 +1789,22 @@ export const buildApp = (options: BuildAppOptions = {}) => {
     } catch (error) {
       res.status(409).json({ code: "INVALID_TRANSITION", message: (error as Error).message });
     }
+  }));
+
+  app.use((error: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const message = error instanceof Error ? error.message : "Internal server error";
+    process.stderr.write(`[express] ${req.method} ${req.path} - ${message}\n`);
+
+    if (res.headersSent) {
+      return;
+    }
+
+    if (req.path.startsWith("/api/")) {
+      res.status(500).json({ code: "INTERNAL_ERROR", message });
+      return;
+    }
+
+    res.status(500).type("text").send(message);
   });
 
   app.get("/api/dashboard/summary", (_req, res) => {
